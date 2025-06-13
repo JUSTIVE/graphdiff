@@ -1,0 +1,2 @@
+/Users/ben/git/personal/graphdiff/obj/Debug/net9.0/graphdiff.AssemblyInfoInputs.cache
+/Users/ben/git/personal/graphdiff/obj/Debug/net9.0/graphdiff.AssemblyInfo.fs

@@ -1,2 +1,0 @@
-# graphdiff
-diff graphql schema
