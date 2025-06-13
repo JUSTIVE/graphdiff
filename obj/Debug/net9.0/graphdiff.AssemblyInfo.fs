@@ -10,7 +10,7 @@ open System.Reflection
 [<assembly: System.Reflection.AssemblyCompanyAttribute("graphdiff")>]
 [<assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")>]
 [<assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")>]
-[<assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+8be1b5cb8a0db1fc4f57f753c1ae90d6b8d2fd91")>]
+[<assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+5dc35377f56d007db493af189d3a4d89618efea4")>]
 [<assembly: System.Reflection.AssemblyProductAttribute("graphdiff")>]
 [<assembly: System.Reflection.AssemblyTitleAttribute("graphdiff")>]
 [<assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")>]
