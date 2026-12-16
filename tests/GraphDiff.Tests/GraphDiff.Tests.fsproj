@@ -9,6 +9,7 @@
     <Compile Include="LexerTests.fs" />
     <Compile Include="ParserTests.fs" />
     <Compile Include="DiffTests.fs" />
+    <Compile Include="IncrementalTests.fs" />
     <Compile Include="CliTests.fs" />
   </ItemGroup>
 

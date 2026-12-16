@@ -3,6 +3,7 @@ namespace GraphDiff.Core
 open System
 open System.Numerics
 open System.Text
+open System.Runtime.CompilerServices
 
 /// 미리 넣어 두는 이름들의 고정 id 입니다. 파서는 키워드를 문자열 대신 id 로 비교합니다.
 module Kw =
@@ -116,8 +117,9 @@ type Interner() =
         table <- next
 
     let add (slot: int) (h: uint32) (buf: byte[]) (start: int) (len: int) =
-        if arenaLen + len > arena.Length then
-            let next = Array.zeroCreate (max (arena.Length * 2) (arenaLen + len))
+        // 끝에 16바이트 여유를 둬 InternPadded 가 8바이트 단위로 넘겨 읽어도 되게 합니다.
+        if arenaLen + len + 16 > arena.Length then
+            let next = Array.zeroCreate (max (arena.Length * 2) (arenaLen + len + 16))
             Buffer.BlockCopy(arena, 0, next, 0, arenaLen)
             arena <- next
         Buffer.BlockCopy(buf, start, arena, arenaLen, len)
@@ -157,6 +159,47 @@ type Interner() =
 
     member _.Count = count
 
+    /// buf 가 [start, start + len + 16) 까지 읽어도 되는 버퍼(Source 의 패딩)일 때 쓰는 빠른 경로입니다.
+    ///
+    /// 16바이트 이하 이름은 8바이트 읽기 두 번으로 해시하고 비교합니다(바이트 루프·SequenceEqual 호출 없음).
+    /// 해시 값은 Intern 과 같으므로 같은 테이블을 함께 씁니다.
+    member _.InternPadded(buf: byte[], start: int, len: int) =
+        if len > 16 || len = 0 then
+            intern buf start len
+        else
+            let inline mask (n: int) = if n >= 8 then UInt64.MaxValue else (1UL <<< (8 * n)) - 1UL
+            let lo = Unsafe.ReadUnaligned<uint64>(&buf[start]) &&& mask len
+            let hi = if len > 8 then Unsafe.ReadUnaligned<uint64>(&buf[start + 8]) &&& mask (len - 8) else 0UL
+            // hash64 를 len <= 16 에 맞게 펼친 것입니다.
+            let mutable h = 0x9E3779B97F4A7C15UL ^^^ uint64 len
+            let mutable tail = lo
+            if len >= 8 then
+                h <- BitOperations.RotateLeft(h ^^^ (lo * 0xFF51AFD7ED558CCDUL), 29) * 0xC4CEB9FE1A85EC53UL
+                tail <- hi
+                if len = 16 then
+                    h <- BitOperations.RotateLeft(h ^^^ (hi * 0xFF51AFD7ED558CCDUL), 29) * 0xC4CEB9FE1A85EC53UL
+                    tail <- 0UL
+            h <- h ^^^ (tail * 0xFF51AFD7ED558CCDUL)
+            h <- h ^^^ (h >>> 33)
+            h <- h * 0xFF51AFD7ED558CCDUL
+            h <- h ^^^ (h >>> 33)
+            let h32 = uint32 h
+            let mask32 = table.Length - 1
+            let mutable slot = int (h32 &&& uint32 mask32)
+            let mutable result = -1
+            while result < 0 do
+                let id = table[slot]
+                if id < 0 then
+                    result <- add slot h32 buf start len
+                elif hashes[id] = h32 && int (spans[id] >>> 32) = len then
+                    let off = int (uint32 spans[id])
+                    let alo = Unsafe.ReadUnaligned<uint64>(&arena[off]) &&& mask len
+                    let ahi = if len > 8 then Unsafe.ReadUnaligned<uint64>(&arena[off + 8]) &&& mask (len - 8) else 0UL
+                    if alo = lo && ahi = hi then result <- id else slot <- (slot + 1) &&& mask32
+                else
+                    slot <- (slot + 1) &&& mask32
+            result
+
     /// 바이트열의 64비트 해시입니다. 0 이 나오지 않게 1 로 바꿉니다(0 은 "없음" 표시).
     static member Hash64(buf: byte[], start: int, len: int) =
         let h = hash64 buf start len
@@ -170,6 +213,15 @@ type Interner() =
 
     /// id 의 바이트가 buf[start..start+len) 와 같은지 봅니다. 해시를 계산하지 않습니다.
     member _.Matches(id: int, buf: byte[], start: int, len: int) = same id buf start len
+
+    /// 다른 인터너의 id 를 이 인터너의 id 로 옮깁니다(같은 바이트면 같은 id).
+    member _.InternFrom(other: Interner, id: int) =
+        let struct (arr, off, len) = other.Raw id
+        intern arr off len
+
+    member internal _.Raw(id: int) : struct (byte[] * int * int) =
+        let s = spans[id]
+        struct (arena, int (uint32 s), int (s >>> 32))
 
     member _.GetBytes(id: int) =
         let s = spans[id]

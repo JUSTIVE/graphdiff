@@ -61,3 +61,11 @@ type TypeRef =
 
     interface System.IEquatable<TypeRef> with
         member t.Equals(o: TypeRef) = o.Raw = t.Raw
+
+type TypeKind =
+    | Scalar = 0
+    | Object = 1
+    | Interface = 2
+    | Union = 3
+    | Enum = 4
+    | InputObject = 5

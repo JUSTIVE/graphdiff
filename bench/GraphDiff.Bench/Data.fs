@@ -23,8 +23,8 @@ let private github () =
         failwithf "%s is missing. Run scripts/fetch-bench-data.sh first." path
     File.ReadAllText path
 
-/// GitHub 스키마를 문법이 깨지지 않게 바꿉니다: 50번째 필드마다 `!` 를 넣거나 빼고, 200번째마다 이름을 바꿉니다.
-let private mutateGithub (text: string) =
+/// GitHub 스키마를 문법이 깨지지 않게 바꿉니다: every 번째 필드마다 `!` 를 넣거나 빼고, renameEvery 번째마다 이름을 바꿉니다.
+let private mutateGithubEvery (every: int) (renameEvery: int) (text: string) =
     let fieldLine = Regex(@"^(\s+)(\w+)(: [\w\[\]!]+)$", RegexOptions.Compiled)
     let lines = text.Split('\n')
     let mutable k = 0
@@ -33,8 +33,8 @@ let private mutateGithub (text: string) =
         let m = fieldLine.Match line
         if m.Success then
             k <- k + 1
-            if k % 200 = 0 then lines[i] <- m.Groups[1].Value + m.Groups[2].Value + "Renamed" + m.Groups[3].Value
-            elif k % 50 = 0 then lines[i] <- (if line.EndsWith "!" then line.TrimEnd '!' else line + "!")
+            if k % renameEvery = 0 then lines[i] <- m.Groups[1].Value + m.Groups[2].Value + "Renamed" + m.Groups[3].Value
+            elif k % every = 0 then lines[i] <- (if line.EndsWith "!" then line.TrimEnd '!' else line + "!")
     String.Join("\n", lines)
 
 let private cache = Collections.Generic.Dictionary<string, byte[]>()
@@ -46,7 +46,10 @@ let load (name: string) : byte[] =
         let text =
             match name with
             | "github" -> github ()
-            | "github-new" -> mutateGithub (github ())
+            | "github-new" -> mutateGithubEvery 50 200 (github ())
+            // 실제 PR 에 가까운 작은 변경: 필드 약 10개 nullability 변경, 2개 이름 변경
+            | "github-few" -> github ()
+            | "github-few-new" -> mutateGithubEvery 1000 5000 (github ())
             | "synthetic" -> Synthetic.schema 5000 42 false
             | "synthetic-new" -> Synthetic.schema 5000 42 true
             | "queries" -> Synthetic.queries 3000 7 false

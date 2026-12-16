@@ -119,7 +119,7 @@ type Diff() =
     let mutable schemas = Unchecked.defaultof<SchemaDocument * SchemaDocument>
     let mutable docs = Unchecked.defaultof<QueryDocument * QueryDocument>
 
-    [<Params("github", "synthetic", "queries")>]
+    [<Params("github", "github-few", "synthetic", "queries")>]
     member val Input = "" with get, set
 
     [<GlobalSetup>]
@@ -133,11 +133,18 @@ type Diff() =
         else
             schemas <- SchemaParser.parse it (Source.OfBytes oldBytes), SchemaParser.parse it (Source.OfBytes newBytes)
 
-    [<Benchmark(Description = "End-to-end (parse both + diff)")>]
+    [<Benchmark(Description = "End-to-end (incremental)")>]
     member _.EndToEnd() =
         let r =
             if isQuery then GraphQLDiff.DiffQueries(ReadOnlySpan<byte>(oldBytes), ReadOnlySpan<byte>(newBytes))
             else GraphQLDiff.DiffSchemas(ReadOnlySpan<byte>(oldBytes), ReadOnlySpan<byte>(newBytes))
+        r.Changes.Length
+
+    [<Benchmark(Description = "End-to-end, full parse (before)")>]
+    member _.EndToEndFull() =
+        let r =
+            if isQuery then GraphQLDiff.DiffQueries(ReadOnlySpan<byte>(oldBytes), ReadOnlySpan<byte>(newBytes))
+            else SchemaIncremental.diffFull (Source.OfBytes oldBytes) (Source.OfBytes newBytes)
         r.Changes.Length
 
     [<Benchmark(Description = "Diff only (pre-parsed)")>]

@@ -1,0 +1,133 @@
+module GraphDiff.Tests.IncrementalTests
+
+open System
+open System.IO
+open System.Text
+open Xunit
+open GraphDiff.Core
+
+let private result (r: DiffResult) =
+    r.Changes |> Array.map (fun c -> c.Kind, c.Severity, c.Path, c.Message) |> List.ofArray
+
+let private outcome (f: unit -> DiffResult) =
+    try
+        Ok(result (f ()))
+    with :? GraphQLSyntaxException as e ->
+        Error e.Message
+
+/// 증분 diff 와 전체 diff 가 같은 변경(또는 같은 오류)을 내는지 봅니다.
+let assertSame (oldText: string) (newText: string) =
+    let full = outcome (fun () -> SchemaIncremental.diffFull (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
+    // 기본 설정, 모두 순차, 그리고 아주 작은 조각 + 항상 병렬 + 항상 동시 파싱(remap)으로 강제한 경우.
+    // 작은 조각은 경계를 블록 문자열·정의 가운데에 자주 떨어뜨려 추측 실패 → 순차 경로도 함께 검증합니다.
+    let variants =
+        [ "default", (fun a b -> SchemaIncremental.diff a b)
+          "sequential", SchemaIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue
+          "forced parallel", SchemaIncremental.diffWith 48 0 0 ]
+    for name, f in variants do
+        let inc = outcome (fun () -> f (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
+        if full <> inc then
+            failwithf "incremental (%s) and full diff disagree\n--- old\n%s\n--- new\n%s\nfull: %A\nincremental: %A" name oldText newText full inc
+
+[<Fact>]
+let ``extensions, schema definitions and root types`` () =
+    let cases =
+        [ "type Query { a: Int }", "type Query { a: Int } extend type Query { b: Int }"
+          "type Query { a: Int } extend type Query { b: Int }", "type Query { a: Int } extend type Query { b: String }"
+          "type Q { a: Int } type Query { a: Int }", "schema { query: Q } type Q { a: Int } type Query { a: Int }"
+          "schema { query: Q } type Q { a: Int }", "schema { query: Q } extend schema { mutation: Q } type Q { a: Int }"
+          "type Query { a: Int }", "type Query { a: Int } type Mutation { a: Int }"
+          "type Query { a: Int } type Mutation { a: Int }", "type Mutation { a: Int }"
+          "directive @a on FIELD type Query { a: Int }", "directive @a on FIELD | QUERY type Query { a: Int }"
+          "directive @a on FIELD", "type a { a: Int } directive @a on FIELD"
+          "scalar A", "type A { a: Int }"
+          "\"d\" type A { a: Int }", "\"\"\"\n  d\n\"\"\"\ntype A { a: Int }"
+          "type A { a: Int }", "type A {\n  a: Int\n}"
+          "type A { a: Int }", "type A { a: Int } # comment"
+          "type A { a: Int } type A { a: Int }", "type A { a: Int } type A { a: Int }"
+          "type A { a: Int } extend input A { b: Int }", "type A { a: Int } extend input A { b: Int }"
+          "type A { a: Int }", "type A { a Int }"
+          "type A { a: Int }", "query { a }"
+          "directive @a on NOWHERE", "directive @a on NOWHERE" ]
+    for a, b in cases do
+        assertSame a b
+        assertSame b a
+
+// ---- 무작위 변형 ----
+
+let private baseSchema (rng: Random) =
+    let sb = StringBuilder()
+    sb.Append("schema { query: Query }\n") |> ignore
+    sb.Append("type Query {\n") |> ignore
+    for i in 0..9 do
+        sb.AppendFormat("  t{0}(id: ID!, first: Int = 10): T{0}\n", i) |> ignore
+    sb.Append("}\n") |> ignore
+    for i in 0..19 do
+        match i % 5 with
+        | 0 -> sb.AppendFormat("enum E{0} {{\n  A\n  B\n  C\n}}\n", i) |> ignore
+        | 1 -> sb.AppendFormat("input I{0} {{\n  a: Int\n  b: String!\n}}\n", i) |> ignore
+        | 2 -> sb.AppendFormat("union U{0} = T{1} | T{2}\n", i, i - 2, i - 1) |> ignore
+        | _ ->
+            sb.AppendFormat("\"\"\"\nType {0}\n\"\"\"\ntype T{0} implements Node {{\n", i) |> ignore
+            for f in 0 .. 2 + rng.Next 4 do
+                sb.AppendFormat("  f{0}(x: Int): String\n", f) |> ignore
+            sb.Append("  id: ID!\n}\n") |> ignore
+    sb.Append("interface Node {\n  id: ID!\n}\n") |> ignore
+    sb.Append("directive @tag(name: String) repeatable on FIELD_DEFINITION | OBJECT\n") |> ignore
+    sb.Append("scalar Date\n") |> ignore
+    sb.ToString()
+
+/// 줄 단위로 문법이 깨지지 않게 바꿉니다.
+let private mutate (rng: Random) (text: string) =
+    let lines = text.Split('\n') |> ResizeArray
+    for _ in 1 .. 1 + rng.Next 4 do
+        let i = rng.Next lines.Count
+        let line = lines[i]
+        match rng.Next 9 with
+        | 0 when line.StartsWith "  f" -> lines[i] <- line + "!"
+        | 1 when line.StartsWith "  f" -> lines[i] <- line.Replace("(x: Int)", "(x: Int!)")
+        | 2 when line.StartsWith "  f" -> lines[i] <- line.Replace("  f", "  g")
+        | 3 when line = "  B" -> lines[i] <- "  B @deprecated"
+        | 4 when line = "  C" -> lines[i] <- "  D"
+        | 5 -> lines.Insert(i, $"extend type T{rng.Next 20} @tag(name: \"x\")")
+        | 6 -> lines.Insert(i, $"type Extra{rng.Next 5} {{ a: Int }}")
+        | 7 when line.StartsWith "type " || line.StartsWith "enum " -> lines[i] <- "  " + line
+        | 8 when line.StartsWith "  t" -> lines[i] <- line.Replace("first: Int = 10", "first: Int = 20")
+        | _ -> ()
+    String.Join("\n", lines)
+
+[<Fact>]
+let ``incremental equals full on random mutations`` () =
+    let rng = Random 4242
+    for _ in 1..3000 do
+        let a = baseSchema (Random(rng.Next()))
+        let b = mutate rng a
+        let c = mutate rng b
+        assertSame a b
+        assertSame b c
+        assertSame c a
+
+[<Fact>]
+let ``incremental equals full on the GitHub schema`` () =
+    let rec findRoot (dir: DirectoryInfo) =
+        if isNull dir then null
+        elif File.Exists(Path.Combine(dir.FullName, "GraphDiff.slnx")) then dir.FullName
+        else findRoot dir.Parent
+    let root = findRoot (DirectoryInfo AppContext.BaseDirectory)
+    let path = if isNull root then "" else Path.Combine(root, "bench", "data", "github.graphql")
+    if File.Exists path then
+        let text = File.ReadAllText path
+        let rng = Random 1
+        let lines = text.Split('\n')
+        // 필드 줄 몇 개에 ! 를 붙이거나 이름을 바꿉니다.
+        let mutated =
+            lines
+            |> Array.map (fun l ->
+                if l.StartsWith "  " && l.Contains ": " && not (l.Contains "\"") && not (l.Contains "(") && rng.Next 60 = 0 then
+                    if rng.Next 2 = 0 then l.TrimEnd('!') + "!" else l.Replace(": ", "Renamed: ")
+                else
+                    l)
+        let b = String.Join("\n", mutated)
+        assertSame text b
+        assertSame b text
+        assertSame text text

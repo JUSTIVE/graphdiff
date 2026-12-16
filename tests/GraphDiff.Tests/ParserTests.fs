@@ -148,3 +148,18 @@ let ``parses executable documents`` () =
 let ``query errors`` (text: string, expected: string) =
     let e = Assert.Throws<GraphQLSyntaxException>(fun () -> QueryParser.parse (Interner()) (Source.OfString text) |> ignore)
     Assert.Contains(expected, e.Message)
+
+[<Fact>]
+let ``padded interning agrees with plain interning`` () =
+    let rng = System.Random 99
+    let alphabet = "abcXYZ_019"
+    for _ in 1..5000 do
+        let it = Interner()
+        let words = [ for _ in 1..20 -> System.String(Array.init (rng.Next(0, 40)) (fun _ -> alphabet[rng.Next alphabet.Length])) ]
+        // 반은 Intern 으로, 반은 InternPadded 로 넣은 뒤 서로 찾아 같은 id 인지 봅니다.
+        for w in words do
+            let src = Source.OfString w
+            let a = if rng.Next 2 = 0 then it.Intern w else it.InternPadded(src.Bytes, 0, src.Length)
+            Assert.Equal(a, it.InternPadded(src.Bytes, 0, src.Length))
+            Assert.Equal(a, it.Intern w)
+            Assert.Equal(w, it.GetString a)

@@ -87,6 +87,11 @@ Console.WriteLine($"{result.BreakingCount} breaking");
 
 ```
 bytes ──▶ Source(공백 패딩) ──▶ SIMD 렉서 ──▶ uint64[] 토큰 ──▶ 파서 ──▶ 연속 struct 배열 ──▶ merge-join diff
+
+스키마 diff(증분):
+old ─┬─ 조각마다 동시에 렉싱·훑기 ─┐                         ┌─ 바뀐 정의만 파싱 ─┐
+     │                              ├─ 정의 묶음 memcmp ─────┤                    ├─ diff
+new ─┴─ 조각마다 동시에 렉싱·훑기 ─┘                         └─ 바뀐 정의만 파싱 ─┘
 ```
 
 ### 1. SIMD 렉서 (`Lexer.fs`)
@@ -139,6 +144,29 @@ simdjson 의 1단계처럼 입력을 64바이트 블록으로 나눠 두 비트�
 - 멤버·인자·인터페이스·유니온 멤버: 파싱 때 id 순으로 정렬해 두었으므로 merge-join 한 번, `O(n)`.
 - 쿼리 선택 집합: 위 64비트 키로 정렬한 뒤 merge-join. 집합마다 배열을 만들지 않고 공용 스택에 구간을 쌓았다 내립니다.
 
+### 5. 증분 스키마 diff (`Skim.fs`, `SchemaIncremental.fs`)
+
+실제 스키마 두 판은 정의 대부분이 그대로입니다. 그래서 `GraphQLDiff.DiffSchemas`(CLI 포함)는 두 문서를
+통째로 파싱하지 않습니다.
+
+1. **훑기(skim)**: 렉싱한 뒤 파서와 같은 문법을 따라가되 아무것도 만들지 않고(인터닝·구조체·설명 해시 없음)
+   최상위 정의의 토큰·바이트 경계와 열쇠(이름 해시)만 모읍니다. 문법 오류는 파서와 같은 메시지·위치로 냅니다.
+2. **비교**: 같은 대상(타입과 그 `extend`, 디렉티브)을 가리키는 정의 묶음끼리 원본 바이트를 벡터화된 memcmp 로
+   비교합니다. 묶음은 uint64 키 전용 열린 주소법 테이블로 찾습니다.
+3. **바뀐 것만 파싱**: 바이트가 다른 묶음만 파싱해 diff 합니다. 바이트가 같으면 뜻도 같으니 건너뛰어도 결과가
+   같고, 바이트가 달라도 뜻이 같을 수 있는 경우(들여쓰기만 바뀐 설명 등)는 파싱해 비교하므로 역시 같습니다.
+
+병렬화:
+
+- **조각 추측 병렬화**: 큰 문서는 맨 앞 칸 `}` 줄 바로 뒤를 경계 후보로 잡아 조각마다 동시에 렉싱·훑기를
+  합니다. 경계가 블록 문자열 안이거나 정의 가운데였다면 앞 조각이 반드시 "끝나지 않은 문자열/정의" 오류를
+  내므로, 그때는 처음부터 순차로 다시 합니다. 앞 조각이 오류 없이 끝났다면 그 경계는 문자열 밖, 정의 사이입니다.
+- **old·new 동시 준비·파싱**: 두 문서는 서로 다른 스레드에서 준비하고, 바뀐 부분이 크면 따로 인터너를 써서
+  동시에 파싱한 뒤 new 쪽 id 를 old 인터너로 옮깁니다(id 가 바뀐 만큼 범위마다 다시 정렬).
+
+테스트는 무작위 변형 스키마 9천 쌍과 GitHub 스키마를 증분·전체 두 경로로 비교해 변경 목록과 오류가 같은지
+봅니다. 이때 조각 크기를 48바이트로, 병렬 기준을 0 으로 강제해 모든 병렬·추측 실패 경로를 함께 탑니다.
+
 ## 변경 분류
 
 스키마(서버가 바뀔 때 기존 클라이언트 기준):
@@ -170,6 +198,7 @@ GraphQL-Parser 9.5.1)과 JS 의 대표 스키마 diff 도구 graphql-inspector �
 입력:
 
 - **github**: GitHub 공개 GraphQL 스키마 1.45 MiB. 설명(블록 문자열)이 바이트 대부분입니다. `-new` 는 필드 50개마다 `!` 를 바꾸고 200개마다 이름을 바꾼 판입니다.
+- **github-few**: 같은 스키마에서 필드 1000개마다 `!` 를 바꾸고 5000개마다 이름을 바꾼 판(변경 9건). 실제 PR 에 가까운 경우입니다.
 - **synthetic**: 생성한 스키마 2.8 MiB, 타입 5천 개. 짧은 토큰이 빽빽합니다.
 - **queries**: 생성한 실행 문서 10.6 MiB, 연산 3천 개, 선택 48만 개.
 
@@ -198,32 +227,43 @@ GraphDiff 렉서는 할당이 없습니다(토큰 배열은 풀에서 빌림). S
 
 ### Diff
 
-| | 두 문서 파싱 + diff | diff 만 | 찾은 변경 |
+| 입력 | 전체 파싱 diff(이전) | **증분 diff** | 배수 | diff 만 | 찾은 변경 |
+|---|---:|---:|---:|---:|---|
+| github-few (실제 PR 같은 변경) | 5.49 ms | **0.79 ms** | 7.0× | 0.25 ms | 9 |
+| github (촘촘한 변경) | 5.57 ms | **1.80 ms** | 3.1× | 0.27 ms | 130 breaking, 87 safe |
+| synthetic (거의 모든 타입이 바뀜) | 16.5 ms | **6.13 ms** | 2.7× | 1.96 ms | 1101 breaking, 7 dangerous, 1534 safe |
+| queries | 55.1 ms | (전체 파싱) | – | 16.3 ms | 11758 breaking, 2956 dangerous |
+
+BenchmarkDotNet 측정이고 바이트 배열 API 라 패딩 버퍼 복사(문서당 약 0.08 ms)가 들어 있습니다. 파일에서 바로
+읽는 경로(CLI 와 같음)를 따뜻한 상태에서 재면 github-few 가 **0.56 ms**(전체 파싱 대비 10배)입니다.
+증분 diff 의 이득은 바뀐 정의가 적을수록 큽니다. 쿼리 diff 는 아직 전체 파싱입니다.
+
+### CLI 전체 실행
+
+| | github-few | github | 최대 메모리 |
 |---|---:|---:|---:|
-| github | 6.25 ms | 0.28 ms | 130 breaking, 87 safe |
-| synthetic | 18.1 ms | 1.85 ms | 1101 breaking, 7 dangerous, 1534 safe |
-| queries | 61.0 ms | 17.2 ms | 11758 breaking, 2956 dangerous |
+| **graphdiff (Native AOT, 증분)** | **7.3 ms** | **8.8 ms** | 16 MiB |
+| graphdiff (Native AOT, 전체 파싱) | 13.9 ms | 14.1 ms | 19 MiB |
+| 프로세스 시작만(`--version`) | 5.5 ms | | 9 MiB |
+| graphql-inspector | 497.7 ms (68×) | | 303 MiB |
 
-### CLI 전체 실행 (github ↔ github-new)
-
-| | 시간 | 최대 메모리 |
-|---|---:|---:|
-| **graphdiff (Native AOT)** | **15.8 ms** | **19 MiB** |
-| graphdiff (JIT) | 86.7 ms | 59 MiB |
-| graphql-inspector | 472.3 ms (30×) | 303 MiB |
-
-graphql-inspector 와 graphdiff 는 이 입력에서 같은 판정(breaking 130, safe 87)을 냅니다. JIT 판의 시간은
-대부분 런타임 시작이라, CLI 로 쓸 때는 Native AOT 로 퍼블리시하는 것을 권합니다.
+CLI 시간의 대부분은 프로세스 시작입니다. 시작을 뺀 일은 github-few 기준 8.4 → 1.8 ms 입니다.
+graphql-inspector 와 graphdiff 는 github 입력에서 같은 판정(breaking 130, safe 87)을 냅니다. JIT 판(약 87 ms)은
+대부분 런타임 시작이라 CLI 로 쓸 때는 Native AOT 로 퍼블리시하는 것을 권합니다.
 
 ```sh
 dotnet publish src/GraphDiff.Cli -c Release -r osx-arm64 -p:PublishAot=true -o out   # 3.6 MB 단일 바이너리
 ```
+
+측정하는 동안 같은 기기에서 다른 빌드가 돌고 있어(부하 평균 6~12) 병렬 경로 숫자는 한가한 기기보다
+나쁘게 나왔을 수 있습니다.
 
 ### 다시 재기
 
 ```sh
 scripts/fetch-bench-data.sh                                   # GitHub 스키마 받기
 dotnet run -c Release --project bench/GraphDiff.Bench -- --filter '*' --inProcess
+dotnet run -c Release --project bench/GraphDiff.Bench -- profile github-few  # 증분 diff 단계별 시간
 scripts/compare-inspector.sh                                  # CLI 비교(node, hyperfine 필요)
 ```
 
@@ -239,3 +279,6 @@ BenchmarkDotNet 0.15.8 은 아직 .NET 11 런타임을 몰라 별도 프로세�
 - 설명 비교는 64비트 해시라 이론상 충돌로 설명 변경을 놓칠 수 있습니다(변경 하나당 2⁻⁶⁴).
 - 쉼표로 구분한 옛 `implements A, B` 문법은 받지 않습니다(`&` 를 씁니다).
 - 토큰 하나는 16 MiB, 입력은 2 GiB 까지입니다.
+- 증분 diff 는 두 문서에서 바이트가 똑같은 정의를 파싱하지 않으므로, 그런 정의 안의 의미 오류(같은 이름의
+  필드 두 개 등)는 알리지 않습니다. 문법 오류와 중복 타입 정의·종류가 다른 `extend` 는 그대로 알립니다.
+  전부 검사하려면 `SchemaParser.parse` 로 따로 파싱하세요.

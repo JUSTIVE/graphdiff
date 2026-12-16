@@ -25,10 +25,12 @@
     <Compile Include="Lexer.fs" />
     <Compile Include="TypeRef.fs" />
     <Compile Include="Cursor.fs" />
+    <Compile Include="Skim.fs" />
     <Compile Include="Schema.fs" />
     <Compile Include="Query.fs" />
     <Compile Include="Change.fs" />
     <Compile Include="SchemaDiff.fs" />
+    <Compile Include="SchemaIncremental.fs" />
     <Compile Include="QueryDiff.fs" />
     <Compile Include="GraphQLDiff.fs" />
   </ItemGroup>

@@ -3,14 +3,6 @@ namespace GraphDiff.Core
 open System
 open System.Collections.Generic
 
-type TypeKind =
-    | Scalar = 0
-    | Object = 1
-    | Interface = 2
-    | Union = 3
-    | Enum = 4
-    | InputObject = 5
-
 [<Flags>]
 type MemberFlags =
     | None = 0u
@@ -134,7 +126,15 @@ module SchemaParser =
         | TypeKind.Enum -> "enum"
         | _ -> "input"
 
-    let parseTokens (interner: Interner) (src: Source) (tokens: TokenBuffer) : SchemaDocument =
+    /// ranges 가 ValueSome 이면 그 토큰 범위의 정의만 파싱합니다(나머지는 건너뜀).
+    /// 그때 루트 타입 기본값(Query·Mutation·Subscription 타입이 있는지)은 rootTypesPresent 로 받습니다.
+    let internal parseCore
+        (interner: Interner)
+        (src: Source)
+        (tokens: TokenBuffer)
+        (ranges: struct (int * int)[] voption)
+        (rootTypesPresent: struct (bool * bool * bool) voption)
+        : SchemaDocument =
         let c = Cursor(src, tokens, interner)
         let types = ResizeArray<TypeBuilder>()
         let lookup = Dictionary<int, TypeBuilder>()
@@ -145,7 +145,7 @@ module SchemaParser =
         let directives = ResizeArray<DirectiveDef>()
         let directiveNames = HashSet<int>()
         let roots = [| -1; -1; -1 |]
-        let mutable hasSchema = false
+        let hasSchema = ref false
 
         let mergeDirectives (tb: TypeBuilder) (d: int) =
             if d >= 0 then
@@ -261,7 +261,7 @@ module SchemaParser =
             let struct (d, _, _) = c.Directives false
             mergeDirectives tb d
 
-        while c.Kind <> TokenKind.Eof do
+        let definition () =
             let desc = c.Description()
             if c.Kind <> TokenKind.Name then c.Fail($"Expected definition, found {(c.Describe())}")
             let ext = c.IsKeyword Kw.Extend
@@ -270,7 +270,7 @@ module SchemaParser =
                 c.Advance()
             if c.IsKeyword Kw.Schema then
                 c.Advance()
-                hasSchema <- true
+                hasSchema.Value <- true
                 c.Directives false |> ignore
                 if c.Kind = TokenKind.BraceL || not ext then
                     c.Expect TokenKind.BraceL
@@ -336,9 +336,10 @@ module SchemaParser =
                 let mutable locations = 0u
                 let mutable more = true
                 while more do
+                    let offset = c.Offset
                     let id = c.Name()
                     if id < Kw.LocationBase || id >= Kw.LocationBase + Kw.LocationCount then
-                        c.Fail($"Unknown directive location '{(interner.GetString id)}'")
+                        raise (src.Error($"Unknown directive location '{(interner.GetString id)}'", offset))
                     locations <- locations ||| (1u <<< (id - Kw.LocationBase))
                     more <- c.Skip TokenKind.Pipe
                 directives.Add
@@ -352,6 +353,16 @@ module SchemaParser =
                 c.Fail "Executable definitions are not allowed in a schema document"
             else
                 c.Fail($"Unexpected {(c.Describe())}")
+
+        match ranges with
+        | ValueNone ->
+            while c.Kind <> TokenKind.Eof do
+                definition ()
+        | ValueSome rs ->
+            for struct (s, e) in rs do
+                c.Index <- s
+                definition ()
+                if c.Index <> e then c.Fail "Definition boundary mismatch between skim and parse"
 
         // ---- 굳히기 ----
         // 1) extend 로 범위가 여럿인 타입만 범위를 배열 끝에 한데 모읍니다(대부분의 타입은 그대로).
@@ -411,11 +422,14 @@ module SchemaParser =
                   RefStart = tb.RefStart
                   RefCount = rc }
 
-        if not hasSchema then
-            let has id = lookup.ContainsKey id
-            if has Kw.QueryType then roots[0] <- Kw.QueryType
-            if has Kw.MutationType then roots[1] <- Kw.MutationType
-            if has Kw.SubscriptionType then roots[2] <- Kw.SubscriptionType
+        if not hasSchema.Value then
+            let struct (q, m, sub) =
+                match rootTypesPresent with
+                | ValueSome flags -> flags
+                | ValueNone -> struct (lookup.ContainsKey Kw.QueryType, lookup.ContainsKey Kw.MutationType, lookup.ContainsKey Kw.SubscriptionType)
+            if q then roots[0] <- Kw.QueryType
+            if m then roots[1] <- Kw.MutationType
+            if sub then roots[2] <- Kw.SubscriptionType
 
         { Interner = interner
           Types = typeDefs
@@ -427,6 +441,47 @@ module SchemaParser =
           MutationType = roots[1]
           SubscriptionType = roots[2]
           TokenCount = tokens.Count }
+
+    /// 다른 인터너로 파싱한 문서의 id 를 target 인터너 id 로 바꿉니다.
+    /// 두 문서를 다른 스레드에서 따로 파싱한 뒤 diff 하려고 씁니다.
+    let internal remap (doc: SchemaDocument) (target: Interner) : SchemaDocument =
+        let from = doc.Interner
+        let map = Array.init from.Count (fun id -> target.InternFrom(from, id))
+        let inline id (x: int) = if x < 0 then x else map[x]
+        let ty (t: TypeRef) = TypeRef.Create(map[t.NameId], t.Depth, t.NonNullBits)
+        let mem (m: MemberDef) =
+            { m with
+                Name = map[m.Name]
+                Type = ty m.Type
+                Default = id m.Default
+                Directives = id m.Directives
+                DeprecationReason = id m.DeprecationReason }
+        let members = Array.map mem doc.Members
+        let args = Array.map mem doc.Arguments
+        let refs = Array.map (fun r -> map[r]) doc.References
+        // diff 는 범위마다 이름 id 순 정렬을 전제로 merge-join 하므로, id 가 바뀐 만큼 다시 정렬합니다.
+        let sortRange (arr: MemberDef[]) (start: int) (count: int) =
+            if count > 1 then Array.Sort(arr, start, count, byName)
+        for t in doc.Types do
+            sortRange members t.MemberStart t.MemberCount
+            if t.RefCount > 1 then Array.Sort(refs, t.RefStart, t.RefCount)
+        for m in members do
+            sortRange args m.ArgStart m.ArgCount
+        for d in doc.Directives do
+            sortRange args d.ArgStart d.ArgCount
+        { doc with
+            Interner = target
+            Types = doc.Types |> Array.map (fun t -> { t with Name = map[t.Name]; Directives = id t.Directives })
+            Members = members
+            Arguments = args
+            References = refs
+            Directives = doc.Directives |> Array.map (fun d -> { d with Name = map[d.Name] })
+            QueryType = id doc.QueryType
+            MutationType = id doc.MutationType
+            SubscriptionType = id doc.SubscriptionType }
+
+    let parseTokens (interner: Interner) (src: Source) (tokens: TokenBuffer) : SchemaDocument =
+        parseCore interner src tokens ValueNone ValueNone
 
     let parse (interner: Interner) (src: Source) : SchemaDocument =
         use tokens = Lexer.tokenize src

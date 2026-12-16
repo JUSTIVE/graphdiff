@@ -94,6 +94,16 @@ type TokenBuffer(capacity: int) =
         items[count] <- token
         count <- count + 1
 
+    /// 다른 버퍼의 앞 n 개 토큰을 이어 붙입니다.
+    member _.AddRange(other: TokenBuffer, n: int) =
+        if count + n > items.Length then
+            let next = ArrayPool<uint64>.Shared.Rent(max (items.Length * 2) (count + n))
+            Array.Copy(items, next, count)
+            ArrayPool<uint64>.Shared.Return items
+            items <- next
+        Array.Copy(other.Items, 0, items, count, n)
+        count <- count + n
+
     member _.AsSpan() = ReadOnlySpan<uint64>(items, 0, count)
     member _.ToArray() = Array.sub items 0 count
 

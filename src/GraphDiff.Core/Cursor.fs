@@ -136,6 +136,74 @@ type internal Cursor(src: Source, tokens: TokenBuffer, interner: Interner) =
     member _.Advance() =
         if i < last then i <- i + 1
 
+    member _.Index
+        with get () = i
+        and set v = i <- v
+
+    member _.TokenAt(k: int) = items[k]
+    member _.Bytes = bytes
+
+    // ---- 건너뛰기(훑기용) -------------------------------------------------------
+    // 아래는 값을 만들지 않고 문법만 확인하며 지나갑니다. 인터닝·할당이 없습니다.
+
+    member c.SkipName() =
+        if Token.kind items[i] <> TokenKind.Name then c.Fail($"Expected name, found {(c.Describe())}")
+        i <- i + 1
+
+    member c.SkipType(depth: int) =
+        if c.Skip TokenKind.BracketL then
+            if depth >= TypeRef.MaxListDepth then c.Fail "List type nesting is too deep"
+            c.SkipType(depth + 1)
+            c.Expect TokenKind.BracketR
+        else
+            c.SkipName()
+        c.Skip TokenKind.Bang |> ignore
+
+    member c.SkipValue() =
+        match Token.kind items[i] with
+        | TokenKind.BracketL ->
+            i <- i + 1
+            while Token.kind items[i] <> TokenKind.BracketR do
+                if Token.kind items[i] = TokenKind.Eof then c.Fail "Unterminated list value"
+                c.SkipValue()
+            i <- i + 1
+        | TokenKind.BraceL ->
+            i <- i + 1
+            while Token.kind items[i] <> TokenKind.BraceR do
+                if Token.kind items[i] <> TokenKind.Name then c.Fail($"Expected object field name, found {(c.Describe())}")
+                i <- i + 1
+                c.Expect TokenKind.Colon
+                c.SkipValue()
+            i <- i + 1
+        | TokenKind.Dollar ->
+            i <- i + 1
+            c.SkipName()
+        | TokenKind.Name
+        | TokenKind.Int
+        | TokenKind.Float
+        | TokenKind.String
+        | TokenKind.BlockString -> i <- i + 1
+        | _ -> c.Fail($"Expected value, found {(c.Describe())}")
+
+    member c.SkipArguments() =
+        if c.Skip TokenKind.ParenL then
+            while Token.kind items[i] <> TokenKind.ParenR do
+                if Token.kind items[i] <> TokenKind.Name then c.Fail($"Expected argument name, found {(c.Describe())}")
+                i <- i + 1
+                c.Expect TokenKind.Colon
+                c.SkipValue()
+            i <- i + 1
+
+    member c.SkipDirectives() =
+        while Token.kind items[i] = TokenKind.At do
+            i <- i + 1
+            c.SkipName()
+            c.SkipArguments()
+
+    member _.SkipDescription() =
+        let k = Token.kind items[i]
+        if k = TokenKind.String || k = TokenKind.BlockString then i <- i + 1
+
     member _.Describe() =
         let t = items[i]
         match Token.kind t with
@@ -163,7 +231,7 @@ type internal Cursor(src: Source, tokens: TokenBuffer, interner: Interner) =
             c.Fail($"Expected name, found {(c.Describe())}")
         else
             i <- i + 1
-            interner.Intern(bytes, Token.start t, Token.length t)
+            interner.InternPadded(bytes, Token.start t, Token.length t)
 
     member _.IsKeyword(id: int) =
         let t = items[i]

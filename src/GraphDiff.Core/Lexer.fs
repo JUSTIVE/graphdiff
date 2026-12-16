@@ -289,12 +289,14 @@ module Lexer =
     // ---- 전체 -----------------------------------------------------------------
 
     /// 바이트 단위 레퍼런스 렉서입니다.
-    let tokenizeScalar (src: Source) : TokenBuffer =
+    /// [start, stop) 만 렉싱합니다. stop 을 넘는 토큰(끝나지 않은 문자열 등)은 오류입니다.
+    /// stop 은 입력 끝이거나 줄 시작이어야 합니다(이름·숫자가 stop 을 넘지 않도록).
+    let tokenizeScalarRange (src: Source) (start: int) (stop: int) : TokenBuffer =
         let buf = src.Bytes
-        let len = src.Length
-        let tokens = new TokenBuffer(len / 6 + 64)
+        let len = stop
+        let tokens = new TokenBuffer((stop - start) / 6 + 64)
         use p = fixed buf
-        let mutable pos = bomLength buf len
+        let mutable pos = if start = 0 then bomLength buf len else start
         while pos < len do
             let c = at p pos
             if isWs c then
@@ -316,12 +318,14 @@ module Lexer =
         tokens
 
     /// 64바이트 블록 비트마스크로 공백과 이름을 건너뛰는 SIMD 렉서입니다.
-    let tokenizeSimd (src: Source) : TokenBuffer =
+    /// tokenizeScalarRange 와 같은 계약의 SIMD 판입니다. 블록은 64바이트 정렬이라 start 앞 바이트를
+    /// 읽을 수 있지만 마스크는 pos 부터만 봅니다.
+    let tokenizeSimdRange (src: Source) (start: int) (stop: int) : TokenBuffer =
         let buf = src.Bytes
-        let len = src.Length
-        let tokens = new TokenBuffer(len / 6 + 64)
+        let len = stop
+        let tokens = new TokenBuffer((stop - start) / 6 + 64)
         use p = fixed buf
-        let mutable pos = bomLength buf len
+        let mutable pos = if start = 0 then bomLength buf len else start
         let mutable blockStart = -1
         let mutable ws = 0UL
         let mutable nm = 0UL
@@ -371,6 +375,12 @@ module Lexer =
         tokens
 
     let IsSimdAccelerated = Vector128.IsHardwareAccelerated
+
+    let tokenizeScalar (src: Source) = tokenizeScalarRange src 0 src.Length
+    let tokenizeSimd (src: Source) = tokenizeSimdRange src 0 src.Length
+
+    let tokenizeRange (src: Source) (start: int) (stop: int) : TokenBuffer =
+        if IsSimdAccelerated then tokenizeSimdRange src start stop else tokenizeScalarRange src start stop
 
     let tokenize (src: Source) : TokenBuffer =
         if IsSimdAccelerated then tokenizeSimd src else tokenizeScalar src

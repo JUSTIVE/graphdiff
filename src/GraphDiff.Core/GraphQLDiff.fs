@@ -12,11 +12,9 @@ type GraphQLDiff =
     static member ParseSchema(source: Source, interner: Interner) = SchemaParser.parse interner source
     static member ParseQuery(source: Source, interner: Interner) = QueryParser.parse interner source
 
+    /// 바뀐 정의만 파싱하는 증분 diff 입니다(SchemaIncremental). 결과는 두 문서를 통째로 비교한 것과 같습니다.
     static member DiffSchemas(oldSource: Source, newSource: Source) : DiffResult =
-        let it = Interner()
-        let a = SchemaParser.parse it oldSource
-        let b = SchemaParser.parse it newSource
-        SchemaDiff.diff a b
+        SchemaIncremental.diff oldSource newSource
 
     static member DiffSchemas(oldSdl: string, newSdl: string) =
         GraphQLDiff.DiffSchemas(Source.OfString(oldSdl, "old"), Source.OfString(newSdl, "new"))
