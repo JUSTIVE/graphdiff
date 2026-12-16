@@ -19,8 +19,9 @@ type internal DefSpan =
 /// 이름 인터닝·구조체 생성·설명 해시를 하지 않으므로 파싱보다 훨씬 쌉니다. 문법 오류는 파서와 같은
 /// 메시지로 냅니다. 증분 diff 는 이 경계로 두 문서에서 바이트가 똑같은 정의를 찾아 파싱을 건너뜁니다.
 module internal Skim =
+    /// 키가 0 인 정의는 증분 diff 가 항상 파싱합니다(schema 정의, 익명 연산).
     [<Literal>]
-    let SchemaKey = 0UL
+    let AlwaysParseKey = 0UL
 
     let typeKey (bytes: byte[]) (start: int) (len: int) =
         let h = Interner.Hash64(bytes, start, len) &&& ~~~1UL
@@ -94,7 +95,7 @@ module internal Skim =
             if ext then
                 if hasDesc then c.Fail "Extensions cannot have a description"
                 c.Advance()
-            let mutable key = SchemaKey
+            let mutable key = AlwaysParseKey
             let mutable kind = 255uy
             if c.IsKeyword Kw.Schema then
                 c.Advance()
@@ -173,6 +174,95 @@ module internal Skim =
                 { Key = key
                   Kind = kind
                   IsExtension = ext
+                  FirstToken = first
+                  EndToken = c.Index
+                  ByteStart = Token.start (c.TokenAt first)
+                  ByteEnd = Token.start lastTok + Token.length lastTok }
+        out.ToArray()
+
+    /// 실행 문서의 최상위 정의(연산·프래그먼트)를 훑습니다. 연산 키는 이름 해시의 짝수, 프래그먼트는 홀수,
+    /// 익명 연산은 0(항상 파싱)입니다. 익명 연산은 문서 안 순서로 짝지으므로 건너뛰면 순번이 어긋나기 때문입니다.
+    let query (src: Source) (tokens: TokenBuffer) (interner: Interner) : DefSpan[] =
+        let c = Cursor(src, tokens, interner)
+        let bytes = src.Bytes
+        let out = ResizeArray<DefSpan>(tokens.Count / 64 + 8)
+
+        let rec selectionSet (depth: int) =
+            if depth > 512 then c.Fail "Selection set nesting is too deep"
+            c.Expect TokenKind.BraceL
+            let mutable any = false
+            while c.Kind <> TokenKind.BraceR do
+                if c.Kind = TokenKind.Eof then c.Fail "Unterminated selection set"
+                selection depth
+                any <- true
+            if not any then c.Fail "Selection set cannot be empty"
+            c.Advance()
+
+        and selection (depth: int) =
+            if c.Skip TokenKind.Spread then
+                if c.Kind = TokenKind.Name && not (c.IsKeyword Kw.On) then
+                    c.SkipName()
+                    c.SkipDirectives()
+                else
+                    if c.IsKeyword Kw.On then
+                        c.Advance()
+                        c.SkipName()
+                    c.SkipDirectives()
+                    selectionSet (depth + 1)
+            else
+                c.SkipName()
+                if c.Skip TokenKind.Colon then c.SkipName()
+                c.SkipArguments()
+                c.SkipDirectives()
+                if c.Kind = TokenKind.BraceL then selectionSet (depth + 1)
+
+        let variables () =
+            if c.Skip TokenKind.ParenL then
+                while c.Kind <> TokenKind.ParenR do
+                    if c.Kind = TokenKind.Eof then c.Fail "Unterminated variable definitions"
+                    c.Expect TokenKind.Dollar
+                    c.SkipName()
+                    c.Expect TokenKind.Colon
+                    c.SkipType 0
+                    if c.Skip TokenKind.Equals then c.SkipValue()
+                    c.SkipDirectives()
+                c.Advance()
+
+        while c.Kind <> TokenKind.Eof do
+            let first = c.Index
+            let mutable key = AlwaysParseKey
+            if c.Kind = TokenKind.BraceL then
+                selectionSet 0
+            elif c.IsKeyword Kw.Query || c.IsKeyword Kw.Mutation || c.IsKeyword Kw.Subscription then
+                c.Advance()
+                if c.Kind = TokenKind.Name then
+                    let t = c.Token
+                    c.SkipName()
+                    key <- typeKey bytes (Token.start t) (Token.length t)
+                variables ()
+                c.SkipDirectives()
+                selectionSet 0
+            elif c.IsKeyword Kw.Fragment then
+                c.Advance()
+                let t = c.Token
+                c.SkipName()
+                key <- directiveKey bytes (Token.start t) (Token.length t)
+                c.ExpectKeyword Kw.On
+                c.SkipName()
+                c.SkipDirectives()
+                selectionSet 0
+            elif c.Kind = TokenKind.String || c.Kind = TokenKind.BlockString || c.IsKeyword Kw.Type
+                 || c.IsKeyword Kw.Schema || c.IsKeyword Kw.Extend || c.IsKeyword Kw.Input
+                 || c.IsKeyword Kw.Enum || c.IsKeyword Kw.Interface || c.IsKeyword Kw.Union
+                 || c.IsKeyword Kw.Scalar || c.IsKeyword Kw.Directive then
+                c.Fail "Type system definitions are not allowed in an executable document"
+            else
+                c.Fail($"Unexpected {(c.Describe())}")
+            let lastTok = c.TokenAt(c.Index - 1)
+            out.Add
+                { Key = key
+                  Kind = 255uy
+                  IsExtension = false
                   FirstToken = first
                   EndToken = c.Index
                   ByteStart = Token.start (c.TokenAt first)

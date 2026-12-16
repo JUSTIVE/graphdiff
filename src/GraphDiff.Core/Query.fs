@@ -65,9 +65,15 @@ module QueryParser =
     [<Literal>]
     let MaxDepth = 512
 
-    let parseTokens (interner: Interner) (src: Source) (tokens: TokenBuffer) : QueryDocument =
+    /// ranges 가 ValueSome 이면 그 토큰 범위의 정의만 파싱합니다(나머지는 건너뜀).
+    let internal parseCore (interner: Interner) (src: Source) (tokens: TokenBuffer) (ranges: struct (int * int)[] voption) : QueryDocument =
         let c = Cursor(src, tokens, interner)
-        let sels = ResizeArray<Selection>(tokens.Count / 3 + 4)
+        // 배열 크기는 실제로 파싱할 토큰 수로 어림합니다(일부만 파싱할 때 문서 전체 크기로 잡지 않도록).
+        let work =
+            match ranges with
+            | ValueNone -> tokens.Count
+            | ValueSome rs -> rs |> Array.sumBy (fun struct (s, e) -> e - s)
+        let sels = ResizeArray<Selection>(work / 3 + 4)
         let ops = ResizeArray<OperationDef>()
         let frags = ResizeArray<FragmentDef>()
         let vars = ResizeArray<VariableDef>()
@@ -146,7 +152,7 @@ module QueryParser =
                 c.Advance()
             struct (start, vars.Count - start)
 
-        while c.Kind <> TokenKind.Eof do
+        let definition () =
             if c.Kind = TokenKind.BraceL then
                 let ss = selectionSet 0
                 ops.Add
@@ -193,6 +199,16 @@ module QueryParser =
             else
                 c.Fail($"Unexpected {(c.Describe())}")
 
+        match ranges with
+        | ValueNone ->
+            while c.Kind <> TokenKind.Eof do
+                definition ()
+        | ValueSome rs ->
+            for struct (s, e) in rs do
+                c.Index <- s
+                definition ()
+                if c.Index <> e then c.Fail "Definition boundary mismatch between skim and parse"
+
         let seen = HashSet<int>()
         for o in ops do
             if o.Name >= 0 && not (seen.Add o.Name) then
@@ -208,6 +224,38 @@ module QueryParser =
           Variables = vars.ToArray()
           Selections = sels.ToArray()
           TokenCount = tokens.Count }
+
+    let parseTokens (interner: Interner) (src: Source) (tokens: TokenBuffer) : QueryDocument =
+        parseCore interner src tokens ValueNone
+
+    /// 다른 인터너로 파싱한 문서의 id 를 target 인터너 id 로 바꿉니다. 쿼리 diff 는 이름 id 순서에 기대지
+    /// 않으므로(선택 집합은 diff 때 정렬, 연산·변수는 사전) 다시 정렬할 필요가 없습니다.
+    let internal remap (doc: QueryDocument) (target: Interner) : QueryDocument =
+        let from = doc.Interner
+        let map = Array.init from.Count (fun id -> target.InternFrom(from, id))
+        let inline id (x: int) = if x < 0 then x else map[x]
+        { doc with
+            Interner = target
+            Operations = doc.Operations |> Array.map (fun o -> { o with Name = id o.Name; Directives = id o.Directives })
+            Fragments =
+                doc.Fragments
+                |> Array.map (fun f -> { f with Name = id f.Name; TypeCondition = id f.TypeCondition; Directives = id f.Directives })
+            Variables =
+                doc.Variables
+                |> Array.map (fun v ->
+                    { v with
+                        Name = id v.Name
+                        Type = TypeRef.Create(map[v.Type.NameId], v.Type.Depth, v.Type.NonNullBits)
+                        Default = id v.Default
+                        Directives = id v.Directives })
+            Selections =
+                doc.Selections
+                |> Array.map (fun s ->
+                    { s with
+                        Alias = id s.Alias
+                        Name = id s.Name
+                        Arguments = id s.Arguments
+                        Directives = id s.Directives }) }
 
     let parse (interner: Interner) (src: Source) : QueryDocument =
         use tokens = Lexer.tokenize src

@@ -29,9 +29,11 @@
     <Compile Include="Schema.fs" />
     <Compile Include="Query.fs" />
     <Compile Include="Change.fs" />
+    <Compile Include="Incremental.fs" />
     <Compile Include="SchemaDiff.fs" />
     <Compile Include="SchemaIncremental.fs" />
     <Compile Include="QueryDiff.fs" />
+    <Compile Include="QueryIncremental.fs" />
     <Compile Include="GraphQLDiff.fs" />
   </ItemGroup>
 

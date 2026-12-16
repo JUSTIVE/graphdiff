@@ -139,8 +139,12 @@ module SchemaParser =
         let types = ResizeArray<TypeBuilder>()
         let lookup = Dictionary<int, TypeBuilder>()
         // 멤버·인자는 전역 배열 하나에 이어 붙입니다. 토큰 수로 크기를 어림해 키우며 복사하는 일을 줄입니다.
-        let members = ResizeArray<MemberDef>(tokens.Count / 8 + 16)
-        let args = ResizeArray<MemberDef>(tokens.Count / 32 + 16)
+        let work =
+            match ranges with
+            | ValueNone -> tokens.Count
+            | ValueSome rs -> rs |> Array.sumBy (fun struct (s, e) -> e - s)
+        let members = ResizeArray<MemberDef>(work / 8 + 16)
+        let args = ResizeArray<MemberDef>(work / 32 + 16)
         let refs = ResizeArray<int>()
         let directives = ResizeArray<DirectiveDef>()
         let directiveNames = HashSet<int>()

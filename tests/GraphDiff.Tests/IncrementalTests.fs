@@ -101,6 +101,7 @@ let ``incremental equals full on random mutations`` () =
     let rng = Random 4242
     for _ in 1..3000 do
         let a = baseSchema (Random(rng.Next()))
+        SchemaParser.parse (Interner()) (Source.OfString a) |> ignore
         let b = mutate rng a
         let c = mutate rng b
         assertSame a b
@@ -131,3 +132,96 @@ let ``incremental equals full on the GitHub schema`` () =
         assertSame text b
         assertSame b text
         assertSame text text
+
+// ---- 쿼리 ----
+
+let assertSameQuery (oldText: string) (newText: string) =
+    let full = outcome (fun () -> QueryIncremental.diffFull (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
+    let variants =
+        [ "default", (fun a b -> QueryIncremental.diff a b)
+          "sequential", QueryIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue
+          "forced parallel", QueryIncremental.diffWith 48 0 0 ]
+    for name, f in variants do
+        let inc = outcome (fun () -> f (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
+        if full <> inc then
+            failwithf "incremental query (%s) and full diff disagree\n--- old\n%s\n--- new\n%s\nfull: %A\nincremental: %A" name oldText newText full inc
+
+[<Fact>]
+let ``query edge cases`` () =
+    let cases =
+        [ "{ a }\n{ b }", "{ a }\n{ b c }"
+          "{ a }\n{ b }", "{ x }\n{ a }\n{ b }"
+          "{ a }\nquery Q { b }", "query Q { b }\n{ a }"
+          "query { a }", "mutation { a }"
+          "query Q { a }", "mutation Q { a }"
+          "query Q { a }\nquery Q { a }", "query Q { a }\nquery Q { a }"
+          "fragment F on T { a }\nfragment F on T { a }", "fragment F on T { a }\nfragment F on T { a }"
+          "query Q { a }", "query Q { a"
+          "query Q { a }", "query Q { }"
+          "query Q { a }", "type T { a: Int }"
+          "query Q($a: Int) { a(x: $a) }", "query Q($a: Int!) { a(x: $a) }"
+          "query F { a }\nfragment F on T { a }", "query F { a }\nfragment F on U { a }"
+          "query Q { ...F }\nfragment F on T { a }", "query Q { ...F }\nfragment F on T { a b }"
+          "query Q { a }\n\"desc\"", "query Q { a }"
+          "query Q { x: a y: b }", "query Q { x: b y: b }"
+          "query Q { x: a(n: 1) }", "query Q { x: a(n: 2) }" ]
+    for a, b in cases do
+        assertSameQuery a b
+        assertSameQuery b a
+
+let private baseQueries (rng: Random) =
+    let sb = StringBuilder()
+    let rec sel (depth: int) (indent: string) =
+        sb.Append(indent).Append("id\n") |> ignore
+        for k in 0 .. 1 + rng.Next 4 do
+            sb.Append(indent) |> ignore
+            if rng.Next 4 = 0 then sb.AppendFormat("a{0}: ", k) |> ignore
+            sb.AppendFormat("f{0}", k) |> ignore
+            if rng.Next 3 = 0 then sb.Append("(first: 10)") |> ignore
+            if depth < 3 && rng.Next 3 = 0 then
+                sb.Append(" {\n") |> ignore
+                sel (depth + 1) (indent + "  ")
+                sb.Append(indent).Append("}\n") |> ignore
+            else
+                sb.Append('\n') |> ignore
+        if rng.Next 4 = 0 then sb.Append(indent).Append("...Common\n") |> ignore
+    for i in 0 .. 4 + rng.Next 8 do
+        if rng.Next 6 = 0 then
+            sb.Append("{\n") |> ignore
+        else
+            sb.AppendFormat("query Op{0}($id: ID!, $n: Int = 10) {{\n", i) |> ignore
+        sel 0 "  "
+        sb.Append("}\n\n") |> ignore
+    // 인자 값의 블록 문자열 안에 맨 앞 칸 `}` 줄을 넣어, 조각 경계 추측이 문자열 안에 떨어지는 경우를 만듭니다.
+    sb.Append("fragment Common on Node {\n  id\n  text(format: \"\"\"\n}\n\n\"\"\")\n}\n") |> ignore
+    sb.ToString()
+
+let private mutateQueries (rng: Random) (text: string) =
+    let lines = text.Split('\n') |> ResizeArray
+    for _ in 1 .. 1 + rng.Next 3 do
+        let i = rng.Next lines.Count
+        let line = lines[i]
+        match rng.Next 7 with
+        | 0 when (line.Trim().StartsWith "f" || line.Trim().StartsWith "a") && not (line.EndsWith "{") -> lines[i] <- line + "Renamed"
+        | 1 when line.Contains "(first: 10)" -> lines[i] <- line.Replace("(first: 10)", "(first: 20)")
+        | 2 when line.StartsWith "query Op" -> lines[i] <- line.Replace("$n: Int = 10", "$n: Int!")
+        | 3 when line.Trim() = "id" -> lines[i] <- line + "\n" + line.Replace("id", "extra")
+        | 4 -> lines.Insert(i, $"query Added{rng.Next 3} {{ x }}")
+        | 5 when line.StartsWith "query Op" -> lines[i] <- line.Replace("query", "mutation")
+        | 6 when line = "{" -> lines[i] <- "query Named {"
+        | 0 when line.Contains ": f" -> lines[i] <- line.Replace(": f", ": g")
+        | _ -> ()
+    String.Join("\n", lines)
+
+[<Fact>]
+let ``incremental query diff equals full on random mutations`` () =
+    let rng = Random 777
+    for _ in 1..2000 do
+        let a = baseQueries (Random(rng.Next()))
+        // 생성한 원본이 실제로 파싱되는지(오류 대 오류만 비교하는 일이 없도록) 확인합니다.
+        QueryParser.parse (Interner()) (Source.OfString a) |> ignore
+        let b = mutateQueries rng a
+        let c = mutateQueries rng b
+        assertSameQuery a b
+        assertSameQuery b c
+        assertSameQuery c a

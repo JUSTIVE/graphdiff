@@ -22,11 +22,9 @@ type GraphQLDiff =
     static member DiffSchemas(oldSdl: ReadOnlySpan<byte>, newSdl: ReadOnlySpan<byte>) =
         GraphQLDiff.DiffSchemas(Source.OfBytes(oldSdl, "old"), Source.OfBytes(newSdl, "new"))
 
+    /// 바뀐 연산·프래그먼트만 파싱하는 증분 diff 입니다(QueryIncremental). 결과는 두 문서를 통째로 비교한 것과 같습니다.
     static member DiffQueries(oldSource: Source, newSource: Source) : DiffResult =
-        let it = Interner()
-        let a = QueryParser.parse it oldSource
-        let b = QueryParser.parse it newSource
-        QueryDiff.diff a b
+        QueryIncremental.diff oldSource newSource
 
     static member DiffQueries(oldDocument: string, newDocument: string) =
         GraphQLDiff.DiffQueries(Source.OfString(oldDocument, "old"), Source.OfString(newDocument, "new"))

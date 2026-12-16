@@ -69,10 +69,11 @@ let schema (typeCount: int) (seed: int) (mutate: bool) =
     sb.ToString()
 
 /// 연산 opCount 개짜리 실행 문서.
-let queries (opCount: int) (seed: int) (mutate: bool) =
+/// 연산 opCount 개짜리 실행 문서. rate 는 변형 확률의 역수입니다(30 이면 선택마다 1/30). 0 이면 변형하지 않습니다.
+let queriesWithRate (opCount: int) (seed: int) (rate: int) =
     let rng = Random seed
     let mrng = Random(seed + 1)
-    let change () = mutate && mrng.Next 30 = 0
+    let change () = rate > 0 && mrng.Next rate = 0
     let sb = StringBuilder(opCount * 600)
     let rec selection (out: StringBuilder) (depth: int) (indent: string) =
         out.Append(indent).Append("id\n") |> ignore
@@ -100,3 +101,5 @@ let queries (opCount: int) (seed: int) (mutate: bool) =
         sb.Append("}\n\n") |> ignore
     sb.Append("fragment CommonFields on Node {\n  id\n  createdAt\n}\n") |> ignore
     sb.ToString()
+
+let queries (opCount: int) (seed: int) (mutate: bool) = queriesWithRate opCount seed (if mutate then 30 else 0)

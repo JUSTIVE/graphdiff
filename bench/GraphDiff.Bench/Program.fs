@@ -11,7 +11,7 @@ let main argv =
     | [| "dump"; dir |] ->
         // 다른 도구(graphql-inspector 등)와 비교할 수 있게 입력을 파일로 씁니다.
         Directory.CreateDirectory dir |> ignore
-        for name in [ "github"; "github-new"; "github-few"; "github-few-new"; "synthetic"; "synthetic-new"; "queries"; "queries-new" ] do
+        for name in [ "github"; "github-new"; "github-few"; "github-few-new"; "synthetic"; "synthetic-new"; "queries"; "queries-new"; "queries-few"; "queries-few-new" ] do
             let path = Path.Combine(dir, name + ".graphql")
             File.WriteAllBytes(path, Data.load name)
             printfn "%s  %d bytes" path (Data.load name).Length
@@ -51,13 +51,19 @@ let main argv =
         time "incremental diff (bytes, API)" 300 (fun () -> (GraphQLDiff.DiffSchemas(ReadOnlySpan<byte>(a), ReadOnlySpan<byte>(b))).Changes.Length)
         0
     | [| "check" |] ->
-        // 벤치 입력이 모두 파싱되고 diff 가 변경을 찾는지 빠르게 확인합니다.
-        for name in [ "github"; "synthetic" ] do
-            let r = GraphQLDiff.DiffSchemas(ReadOnlySpan<byte>(Data.load name), ReadOnlySpan<byte>(Data.load (name + "-new")))
-            printfn "%-10s %6d bytes  %d breaking / %d dangerous / %d safe" name (Data.load name).Length r.BreakingCount r.DangerousCount r.SafeCount
-        let r = GraphQLDiff.DiffQueries(ReadOnlySpan<byte>(Data.load "queries"), ReadOnlySpan<byte>(Data.load "queries-new"))
-        printfn "%-10s %6d bytes  %d breaking / %d dangerous / %d safe" "queries" (Data.load "queries").Length r.BreakingCount r.DangerousCount r.SafeCount
-        0
+        // 벤치 입력마다 증분 diff 와 전체 파싱 diff 가 같은 변경을 내는지 확인합니다.
+        let key (r: GraphDiff.Core.DiffResult) = r.Changes |> Array.map (fun c -> c.Kind, c.Severity, c.Path, c.Message)
+        let mutable ok = true
+        for name in [ "github"; "github-few"; "synthetic"; "queries"; "queries-few" ] do
+            let a = GraphDiff.Core.Source.OfBytes(Data.load name)
+            let b = GraphDiff.Core.Source.OfBytes(Data.load (name + "-new"))
+            let isQuery = name.StartsWith "queries"
+            let inc = if isQuery then GraphDiff.Core.QueryIncremental.diff a b else GraphDiff.Core.SchemaIncremental.diff a b
+            let full = if isQuery then GraphDiff.Core.QueryIncremental.diffFull a b else GraphDiff.Core.SchemaIncremental.diffFull a b
+            let same = key inc = key full
+            ok <- ok && same
+            Console.WriteLine($"{name,-12} {a.Length,9} bytes  {inc.BreakingCount} breaking / {inc.DangerousCount} dangerous / {inc.SafeCount} safe  same-as-full={same}")
+        if ok then 0 else 1
     | _ ->
         BenchmarkSwitcher.FromAssembly(typeof<Benchmarks.Lex>.Assembly).Run(argv) |> ignore
         0

@@ -54,6 +54,9 @@ let load (name: string) : byte[] =
             | "synthetic-new" -> Synthetic.schema 5000 42 true
             | "queries" -> Synthetic.queries 3000 7 false
             | "queries-new" -> Synthetic.queries 3000 7 true
+            // 실제 PR 에 가까운 작은 변경: 선택 2만 개 중 한 곳꼴
+            | "queries-few" -> Synthetic.queries 3000 7 false
+            | "queries-few-new" -> Synthetic.queriesWithRate 3000 7 20000
             | _ -> failwithf "unknown input '%s'" name
         let b = Encoding.UTF8.GetBytes text
         cache[name] <- b
