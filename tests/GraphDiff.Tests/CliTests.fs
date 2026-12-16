@@ -97,3 +97,15 @@ let ``usage errors exit 2`` (args: string) =
 let ``missing file exits 2`` () =
     let code, _, _ = run [] [ "schema"; "/nonexistent/a.graphql"; "/nonexistent/b.graphql" ]
     Assert.Equal(2, code)
+
+[<Fact>]
+let ``strict mode reports errors inside identical definitions`` () =
+    // 두 문서에 똑같이 든 정의 본문 안의 오류(필드 타입 빠짐)는 기본 모드에서는 건너뛰고, --strict 는 알립니다.
+    let broken = "type A { a }\ntype B { b: Int }"
+    let fixedB = "type A { a }\ntype B { b: String }"
+    let code, out, _ = run (schemas broken fixedB) [ "schema"; "old.graphql"; "new.graphql"; "--no-color" ]
+    Assert.Equal(1, code)
+    Assert.Contains("Field 'B.b' changed type", out)
+    let code, _, err = run (schemas broken fixedB) [ "schema"; "old.graphql"; "new.graphql"; "--strict" ]
+    Assert.Equal(2, code)
+    Assert.Contains("Expected ':'", err)

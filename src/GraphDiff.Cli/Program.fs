@@ -25,6 +25,9 @@ Options:
                                     Exit 1 when a change at or above this level exists
                                     (default: breaking)
       --no-color                    Disable ANSI colors (also NO_COLOR)
+      --strict                      Fully parse both documents and report every syntax
+                                    error (the default skips bodies of definitions that
+                                    are byte-identical in both documents)
 
 Exit codes: 0 ok, 1 failing changes found, 2 usage or parse error."""
 
@@ -34,6 +37,7 @@ type Options =
       Color: bool
       Iterations: int
       Query: bool
+      Strict: bool
       Positional: string list }
 
 let parseOptions (args: string list) =
@@ -55,6 +59,7 @@ let parseOptions (args: string list) =
             | _ -> Error($"unknown --fail-on level '{v}'")
         | "--no-color" :: rest -> go { o with Color = false } rest
         | "--query" :: rest -> go { o with Query = true } rest
+        | "--strict" :: rest -> go { o with Strict = true } rest
         | ("-n" | "--iterations") :: v :: rest ->
             match Int32.TryParse v with
             | true, n when n > 0 -> go { o with Iterations = n } rest
@@ -67,6 +72,7 @@ let parseOptions (args: string list) =
           Color = not Console.IsOutputRedirected && isNull (Environment.GetEnvironmentVariable "NO_COLOR")
           Iterations = 20
           Query = false
+          Strict = false
           Positional = [] }
         args
 
@@ -78,8 +84,11 @@ let runDiff (isQuery: bool) (o: Options) =
     | [ a; b ] when a = "-" && b = "-" -> Error "only one side can be read from stdin"
     | [ a; b ] ->
         let result =
-            if isQuery then GraphQLDiff.DiffQueries(load a, load b)
-            else GraphQLDiff.DiffSchemas(load a, load b)
+            match isQuery, o.Strict with
+            | true, false -> GraphQLDiff.DiffQueries(load a, load b)
+            | true, true -> GraphQLDiff.DiffQueriesStrict(load a, load b)
+            | false, false -> GraphQLDiff.DiffSchemas(load a, load b)
+            | false, true -> GraphQLDiff.DiffSchemasStrict(load a, load b)
         match o.Format with
         | Json ->
             use ms = new MemoryStream()

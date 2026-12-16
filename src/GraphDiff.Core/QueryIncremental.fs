@@ -10,11 +10,11 @@ module QueryIncremental =
           Diff = QueryDiff.diff }
 
     /// 병렬화 기준을 정해 diff 합니다. 테스트가 작은 입력으로 모든 경로(조각 나누기, 동시 파싱)를 타게 할 때 씁니다.
-    let internal diffWith (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (alignMaxChanged: float) (oldSrc: Source) (newSrc: Source) =
-        Incremental.run plan chunkSize parallelThreshold parallelParseTokens alignMaxChanged oldSrc newSrc
+    let internal diffWith (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (headers: bool) (alignMaxChanged: float) (oldSrc: Source) (newSrc: Source) =
+        Incremental.run plan chunkSize parallelThreshold parallelParseTokens headers alignMaxChanged oldSrc newSrc
 
     let diff (oldSrc: Source) (newSrc: Source) : DiffResult =
-        Incremental.run plan Incremental.ChunkSize Incremental.ParallelThreshold Incremental.ParallelParseTokens Incremental.AlignMaxChanged oldSrc newSrc
+        Incremental.run plan Incremental.ChunkSize Incremental.ParallelThreshold Incremental.ParallelParseTokens true Incremental.AlignMaxChanged oldSrc newSrc
 
     /// 두 문서를 통째로 파싱해 비교합니다(비교·검증용).
     let diffFull (oldSrc: Source) (newSrc: Source) : DiffResult =

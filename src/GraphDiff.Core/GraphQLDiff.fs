@@ -16,6 +16,11 @@ type GraphQLDiff =
     static member DiffSchemas(oldSource: Source, newSource: Source) : DiffResult =
         SchemaIncremental.diff oldSource newSource
 
+    /// 두 문서를 통째로 파싱해 비교합니다. 결과는 DiffSchemas 와 같고, 두 문서에서 바이트가 같은 정의
+    /// 본문 안의 문법 오류까지 모두 알립니다(DiffSchemas 는 그런 본문을 건너뜁니다).
+    static member DiffSchemasStrict(oldSource: Source, newSource: Source) : DiffResult =
+        SchemaIncremental.diffFull oldSource newSource
+
     static member DiffSchemas(oldSdl: string, newSdl: string) =
         GraphQLDiff.DiffSchemas(Source.OfString(oldSdl, "old"), Source.OfString(newSdl, "new"))
 
@@ -25,6 +30,10 @@ type GraphQLDiff =
     /// 바뀐 연산·프래그먼트만 파싱하는 증분 diff 입니다(QueryIncremental). 결과는 두 문서를 통째로 비교한 것과 같습니다.
     static member DiffQueries(oldSource: Source, newSource: Source) : DiffResult =
         QueryIncremental.diff oldSource newSource
+
+    /// 두 문서를 통째로 파싱해 비교합니다. 결과는 DiffQueries 와 같고, 모든 문법 오류를 알립니다.
+    static member DiffQueriesStrict(oldSource: Source, newSource: Source) : DiffResult =
+        QueryIncremental.diffFull oldSource newSource
 
     static member DiffQueries(oldDocument: string, newDocument: string) =
         GraphQLDiff.DiffQueries(Source.OfString(oldDocument, "old"), Source.OfString(newDocument, "new"))

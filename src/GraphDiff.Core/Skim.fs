@@ -67,7 +67,9 @@ module internal Skim =
             c.SkipDirectives()
 
         let block (item: unit -> unit) =
-            if c.Skip TokenKind.BraceL then
+            if c.Kind = TokenKind.Body then
+                c.Advance() // 머리 모드: 본문은 건너뛴 상태입니다.
+            elif c.Skip TokenKind.BraceL then
                 while c.Kind <> TokenKind.BraceR do
                     if c.Kind = TokenKind.Eof then c.Fail "Unterminated definition body"
                     item ()
@@ -100,7 +102,9 @@ module internal Skim =
             if c.IsKeyword Kw.Schema then
                 c.Advance()
                 c.SkipDirectives()
-                if c.Kind = TokenKind.BraceL || not ext then
+                if c.Kind = TokenKind.Body then
+                    c.Advance()
+                elif c.Kind = TokenKind.BraceL || not ext then
                     c.Expect TokenKind.BraceL
                     while c.Kind <> TokenKind.BraceR do
                         if not (c.IsKeyword Kw.Query || c.IsKeyword Kw.Mutation || c.IsKeyword Kw.Subscription) then
@@ -188,15 +192,18 @@ module internal Skim =
         let out = ResizeArray<DefSpan>(tokens.Count / 64 + 8)
 
         let rec selectionSet (depth: int) =
-            if depth > 512 then c.Fail "Selection set nesting is too deep"
-            c.Expect TokenKind.BraceL
-            let mutable any = false
-            while c.Kind <> TokenKind.BraceR do
-                if c.Kind = TokenKind.Eof then c.Fail "Unterminated selection set"
-                selection depth
-                any <- true
-            if not any then c.Fail "Selection set cannot be empty"
-            c.Advance()
+            if c.Kind = TokenKind.Body then
+                c.Advance() // 머리 모드: 선택 집합은 건너뛴 상태입니다.
+            else
+                if depth > 512 then c.Fail "Selection set nesting is too deep"
+                c.Expect TokenKind.BraceL
+                let mutable any = false
+                while c.Kind <> TokenKind.BraceR do
+                    if c.Kind = TokenKind.Eof then c.Fail "Unterminated selection set"
+                    selection depth
+                    any <- true
+                if not any then c.Fail "Selection set cannot be empty"
+                c.Advance()
 
         and selection (depth: int) =
             if c.Skip TokenKind.Spread then
@@ -231,7 +238,7 @@ module internal Skim =
         while c.Kind <> TokenKind.Eof do
             let first = c.Index
             let mutable key = AlwaysParseKey
-            if c.Kind = TokenKind.BraceL then
+            if c.Kind = TokenKind.BraceL || c.Kind = TokenKind.Body then
                 selectionSet 0
             elif c.IsKeyword Kw.Query || c.IsKeyword Kw.Mutation || c.IsKeyword Kw.Subscription then
                 c.Advance()

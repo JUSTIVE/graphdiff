@@ -69,6 +69,35 @@ let main argv =
             prev <- m
         GraphDiff.Core.Incremental.Trace <- null
         0
+    | [| "ab"; name |] ->
+        // 같은 프로세스에서 경로들을 번갈아 돌려 최솟값을 비교합니다(다른 프로세스 부하가 있을 때).
+        let isQuery = name.StartsWith "queries"
+        let sa = GraphDiff.Core.Source.OfBytes(Data.load name)
+        let sb = GraphDiff.Core.Source.OfBytes(Data.load (name + "-new"))
+        let I = GraphDiff.Core.Incremental.ChunkSize
+        let T = GraphDiff.Core.Incremental.ParallelThreshold
+        let P = GraphDiff.Core.Incremental.ParallelParseTokens
+        let A = GraphDiff.Core.Incremental.AlignMaxChanged
+        let run headers align =
+            if isQuery then GraphDiff.Core.QueryIncremental.diffWith I T P headers align sa sb
+            else GraphDiff.Core.SchemaIncremental.diffWith I T P headers align sa sb
+        let variants =
+            [| "full parse", (fun () -> if isQuery then GraphDiff.Core.QueryIncremental.diffFull sa sb else GraphDiff.Core.SchemaIncremental.diffFull sa sb)
+               "both full lex", (fun () -> run false 0.0)
+               "old full lex + align", (fun () -> run false A)
+               "old headers + align", (fun () -> run true A)
+               "both headers", (fun () -> run true 0.0) |]
+        let best = Array.create variants.Length Double.MaxValue
+        let iters = if isQuery then 5 else 50
+        for round in 1..30 do
+            for v in 0 .. variants.Length - 1 do
+                let f = snd variants[v]
+                let sw = Diagnostics.Stopwatch.StartNew()
+                for _ in 1..iters do f () |> ignore
+                if round > 3 then best[v] <- min best[v] (sw.Elapsed.TotalMilliseconds / float iters)
+        for v in 0 .. variants.Length - 1 do
+            Console.WriteLine($"  {fst variants[v],-24} {best[v],8:F3} ms")
+        0
     | [| "check" |] ->
         // 벤치 입력마다 증분 diff 와 전체 파싱 diff 가 같은 변경을 내는지 확인합니다.
         let key (r: GraphDiff.Core.DiffResult) = r.Changes |> Array.map (fun c -> c.Kind, c.Severity, c.Path, c.Message)

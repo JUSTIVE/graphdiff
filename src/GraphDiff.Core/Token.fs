@@ -24,6 +24,8 @@ type TokenKind =
     | Float = 17uy
     | String = 18uy
     | BlockString = 19uy
+    /// 머리 모드 렉서가 맨 바깥 `{ … }` 본문 하나를 통째로 나타내는 토큰입니다(내용은 렉싱하지 않음).
+    | Body = 20uy
 
 /// 토큰 하나를 uint64 하나에 담습니다.
 ///
@@ -69,6 +71,7 @@ module Token =
         | TokenKind.Float -> "float"
         | TokenKind.String -> "string"
         | TokenKind.BlockString -> "block string"
+        | TokenKind.Body -> "'{ … }'"
         | _ -> "token"
 
 /// 늘어나는 uint64 토큰 배열입니다. 마지막 토큰은 항상 Eof 입니다.

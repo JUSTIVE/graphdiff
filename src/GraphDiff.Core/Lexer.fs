@@ -196,7 +196,8 @@ module Lexer =
     let private checkLength (src: Source) (start: int) (len: int) =
         if len > Token.MaxLength then raise (src.Error("Token is longer than 16 MiB", start))
 
-    let private lexString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) (tokens: TokenBuffer) =
+    /// pos 의 '"' 에서 시작하는 일반 문자열의 끝(닫는 '"' 다음) 위치.
+    let private scanString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) =
         let mutable i = pos + 1
         let mutable fin = -1
         while fin < 0 do
@@ -206,11 +207,10 @@ module Lexer =
             if c = 34uy then fin <- j + 1
             elif c = 92uy then i <- j + 2
             else raise (src.Error("Unterminated string", pos))
-        checkLength src pos (fin - pos)
-        tokens.Add(Token.pack TokenKind.String pos (fin - pos))
         fin
 
-    let private lexBlockString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) (tokens: TokenBuffer) =
+    /// pos 의 '"""' 에서 시작하는 블록 문자열의 끝 위치.
+    let private scanBlockString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) =
         let mutable i = pos + 3
         let mutable fin = -1
         while fin < 0 do
@@ -223,9 +223,42 @@ module Lexer =
             else
                 i <- j + 1
         if fin > len then raise (src.Error("Unterminated block string", pos))
+        fin
+
+    let private lexString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) (tokens: TokenBuffer) =
+        let fin = scanString src p len pos simd
+        checkLength src pos (fin - pos)
+        tokens.Add(Token.pack TokenKind.String pos (fin - pos))
+        fin
+
+    let private lexBlockString (src: Source) (p: nativeptr<byte>) (len: int) (pos: int) (simd: bool) (tokens: TokenBuffer) =
+        let fin = scanBlockString src p len pos simd
         checkLength src pos (fin - pos)
         tokens.Add(Token.pack TokenKind.BlockString pos (fin - pos))
         fin
+
+    /// openPos 의 '{' 와 짝 맞는 '}' 다음 위치를 돌려줍니다. 토큰을 만들지 않고 `{` `}` `"` `#` 만
+    /// 64바이트씩 벡터로 찾아 깊이·문자열·주석만 따라갑니다.
+    let private skipBody (src: Source) (p: nativeptr<byte>) (len: int) (openPos: int) =
+        let mutable depth = 1
+        let mutable i = openPos + 1
+        while depth > 0 do
+            let j = find4 p i len 123uy 125uy 34uy 35uy
+            if j >= len then raise (src.Error("Unterminated definition body", openPos))
+            let c = at p j
+            if c = 123uy then
+                depth <- depth + 1
+                i <- j + 1
+            elif c = 125uy then
+                depth <- depth - 1
+                i <- j + 1
+            elif c = 35uy then
+                i <- findLineEndSimd p (j + 1) len
+            elif at p (j + 1) = 34uy && at p (j + 2) = 34uy then
+                i <- scanBlockString src p len j true
+            else
+                i <- scanString src p len j true
+        i
 
     let private lexNumber (src: Source) (p: nativeptr<byte>) (pos: int) (tokens: TokenBuffer) =
         let mutable i = pos
@@ -371,6 +404,38 @@ module Lexer =
                             pos <- pos + 1
                         else
                             pos <- lexOther src p len pos true tokens
+        tokens.Add(Token.pack TokenKind.Eof len 0)
+        tokens
+
+    /// 머리 모드: 정의의 머리(설명·키워드·이름·implements·디렉티브·변수)만 토큰으로 만들고, 괄호 밖
+    /// 맨 바깥 `{ … }` 본문은 skipBody 로 건너뛰어 Body 토큰 하나로 둡니다. 증분 diff 가 정의 경계와
+    /// 키만 싸게 얻을 때 씁니다. 본문 안 문법은 검사하지 않습니다(끝나지 않은 문자열·본문은 오류).
+    let tokenizeHeadersRange (src: Source) (start: int) (stop: int) : TokenBuffer =
+        let buf = src.Bytes
+        let len = stop
+        let tokens = new TokenBuffer(1024)
+        use p = fixed buf
+        let mutable pos = if start = 0 then bomLength buf len else start
+        let mutable depth = 0 // ( 와 [ 깊이. 그 안의 `{` 는 값(객체)이라 본문이 아닙니다.
+        while pos < len do
+            let c = at p pos
+            if isWs c then
+                pos <- pos + 1
+            elif isNameStart c then
+                let s = pos
+                pos <- pos + 1
+                while isNameChar (at p pos) do
+                    pos <- pos + 1
+                tokens.Add(Token.pack TokenKind.Name s (pos - s))
+            elif c = 123uy && depth = 0 then
+                let e = skipBody src p len pos
+                checkLength src pos (e - pos)
+                tokens.Add(Token.pack TokenKind.Body pos (e - pos))
+                pos <- e
+            else
+                if c = 40uy || c = 91uy then depth <- depth + 1
+                elif (c = 41uy || c = 93uy) && depth > 0 then depth <- depth - 1
+                pos <- lexOther src p len pos true tokens
         tokens.Add(Token.pack TokenKind.Eof len 0)
         tokens
 

@@ -33,6 +33,10 @@ module internal Incremental =
     [<Literal>]
     let AlignMaxChanged = 0.2
 
+    /// 바뀐 정의들의 바이트가 이만큼 넘으면 동시에 렉싱하고, 묶음 비교도 동시에 합니다.
+    [<Literal>]
+    let ParallelLexBytes = 256 * 1024
+
     /// 조각 하나의 최소 크기입니다. 이보다 작게 쪼개면 스레드 비용이 이득보다 큽니다.
     [<Literal>]
     let ChunkSize = 128 * 1024
@@ -385,12 +389,107 @@ module internal Incremental =
     /// 맞춘 new 정의 중 파싱이 필요한 것들을 그 자리에서 렉싱해 토큰 버퍼 끝에 붙입니다.
     /// 정의 하나는 중립 자리에서 시작하므로 따로 렉싱해도 문서 안에서와 토큰이 같습니다.
     let lexMatched (src: Source) (tokens: TokenBuffer) (defs: DefSpan[]) (changed: bool[]) =
+        let todo = ResizeArray<int>()
+        let mutable bytes = 0
         for k in 0 .. defs.Length - 1 do
             if changed[k] && defs[k].FirstToken = NoTokens then
-                use t = Lexer.tokenizeRange src defs[k].ByteStart defs[k].ByteEnd
+                todo.Add k
+                bytes <- bytes + (defs[k].ByteEnd - defs[k].ByteStart)
+        if todo.Count > 0 then
+            let parts = Array.zeroCreate<TokenBuffer> todo.Count
+            let errors = Array.zeroCreate<exn> todo.Count
+            let lexOne (x: int) =
+                let d = defs[todo[x]]
+                try
+                    parts[x] <- Lexer.tokenizeRange src d.ByteStart d.ByteEnd
+                with e ->
+                    errors[x] <- e
+            // 바뀐 정의가 많으면(촘촘한 변경) 동시에 렉싱합니다.
+            if bytes >= ParallelLexBytes then Parallel.For(0, todo.Count, lexOne) |> ignore
+            else for x in 0 .. todo.Count - 1 do lexOne x
+            // 문서 순서로 가장 앞 오류를 원래 예외로 냅니다(전체 경로와 같은 순서).
+            match errors |> Array.tryFind (fun e -> not (isNull e)) with
+            | Some e ->
+                for t in parts do
+                    if not (obj.ReferenceEquals(t, null)) then t.Dispose()
+                ExceptionDispatchInfo.Capture(e).Throw()
+            | None -> ()
+            for x in 0 .. todo.Count - 1 do
+                let k = todo[x]
+                let t = parts[x]
                 let offset = tokens.Count
                 tokens.AddRange(t, t.Count)
                 defs[k] <- { defs[k] with FirstToken = offset; EndToken = offset + t.Count - 1 }
+                t.Dispose()
+
+    /// 토큰이 없는 정의 중 파싱할 것들에 토큰을 붙입니다. 바뀐 바이트가 문서의 1/4 을 넘으면(촘촘한 변경)
+    /// 정의마다 따로 렉싱하는 대신 문서 전체를 조각 병렬로 한 번에 렉싱·훑고, 같은 순서·같은 바이트 위치의
+    /// 정의끼리 짝지어 토큰 범위를 옮겨 붙입니다(짝이 안 맞으면 정의별 렉싱으로 돌아감).
+    let attachTokens (skim: Skim) (chunkSize: int) (src: Source) (interner: Interner) (tokens: TokenBuffer) (defs: DefSpan[]) (changed: bool[]) =
+        let mutable bytes = 0
+        for k in 0 .. defs.Length - 1 do
+            if changed[k] && defs[k].FirstToken = NoTokens then bytes <- bytes + (defs[k].ByteEnd - defs[k].ByteStart)
+        let mutable done' = false
+        // 통째로 렉싱하다 오류가 나면(바뀌지 않은 정의 본문의 오류 등) 정의별 렉싱으로 돌아갑니다. 기본 모드는
+        // 바뀌지 않은 정의의 본문을 검사하지 않으므로, 문서 크기·변경 밀도와 상관없이 같은 동작이 되게 합니다.
+        let whole =
+            if bytes * 4 > src.Length && tokens.Count = 0 then
+                try
+                    ValueSome(prepareDefsWith Environment.ProcessorCount skim chunkSize src interner)
+                with _ ->
+                    ValueNone
+            else
+                ValueNone
+        match whole with
+        | ValueSome(struct (full, fullDefs)) ->
+            let same =
+                fullDefs.Length = defs.Length
+                && Array.forall2 (fun (a: DefSpan) (b: DefSpan) -> a.ByteStart = b.ByteStart && a.ByteEnd = b.ByteEnd) fullDefs defs
+            if same then
+                tokens.AddRange(full, full.Count)
+                for k in 0 .. defs.Length - 1 do
+                    defs[k] <- { defs[k] with FirstToken = fullDefs[k].FirstToken; EndToken = fullDefs[k].EndToken }
+                done' <- true
+            full.Dispose()
+        | ValueNone -> ()
+        if not done' then lexMatched src tokens defs changed
+
+    // ---- 머리 모드 준비 ------------------------------------------------------------
+
+    let private noTokens (ds: DefSpan[]) =
+        for k in 0 .. ds.Length - 1 do
+            ds[k] <- { ds[k] with FirstToken = NoTokens; EndToken = NoTokens }
+        ds
+
+    let private headerDefsSeq (skim: Skim) (src: Source) (interner: Interner) =
+        use t = Lexer.tokenizeHeadersRange src 0 src.Length
+        noTokens (skim src t interner)
+
+    /// 머리 모드로 정의 경계와 키만 찾습니다(본문은 건너뜀). 정의는 모두 NoTokens 이고, 파싱이 필요한
+    /// 정의만 나중에 lexMatched 가 통째로 렉싱합니다. 큰 문서는 조각마다 동시에 하고, 조각 추측이
+    /// 틀리면 순차로 다시 합니다. 오류는 그대로 던지며, 부르는 쪽은 전체 경로로 넘어갑니다.
+    let prepareHeaders (maxChunks: int) (skim: Skim) (chunkSize: int) (src: Source) (interner: Interner) : DefSpan[] =
+        let chunks = min (max 1 maxChunks) (src.Length / chunkSize)
+        if chunks < 2 then
+            headerDefsSeq skim src interner
+        else
+            let bounds = boundaries src chunks
+            let n = bounds.Length - 1
+            let defs = Array.zeroCreate<DefSpan[]> n
+            let mutable failed = 0
+            Parallel.For(
+                0,
+                n,
+                fun k ->
+                    try
+                        use t = Lexer.tokenizeHeadersRange src bounds[k] bounds[k + 1]
+                        defs[k] <- skim src t interner
+                    with _ ->
+                        Threading.Interlocked.Exchange(&failed, 1) |> ignore
+            )
+            |> ignore
+            if failed <> 0 then headerDefsSeq skim src interner
+            else noTokens (Array.concat defs)
 
     let sameGroup (matchedOld: int[]) (oldSrc: Source) (oldDefs: DefSpan[]) (oldNext: int[]) (oa: int) (newSrc: Source) (newDefs: DefSpan[]) (newNext: int[]) (nb: int) =
         let mutable i = oa
@@ -440,14 +539,125 @@ module internal Incremental =
 
     /// 병렬화 기준을 정해 diff 합니다. 테스트가 작은 입력으로 모든 경로(조각 나누기, 맞추기, 동시 파싱)를 타게 할 때 씁니다.
     /// alignMaxChanged 가 0 이하이면 맞추기를 쓰지 않고 두 문서를 모두 통째로 준비합니다.
-    let run (plan: Plan<'Doc>) (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (alignMaxChanged: float) (oldSrc: Source) (newSrc: Source) : DiffResult =
+    /// headers 가 참이면 먼저 머리 모드로 두 문서의 정의 경계·키만 찾고, 실패하면 아래 경로로 넘어갑니다.
+    let run (plan: Plan<'Doc>) (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (headers: bool) (alignMaxChanged: float) (oldSrc: Source) (newSrc: Source) : DiffResult =
         let prepare = prepare plan.Skim chunkSize
         let trace = Trace
         let sw = if isNull trace then null else Diagnostics.Stopwatch.StartNew()
         let lap (label: string) = if not (isNull trace) then trace.Invoke(label, sw.Elapsed.TotalMilliseconds)
         let it = Interner()
-        let struct (struct (oldTokens, oldDefs, oldMap), struct (newTokens, newDefs, newMap), matchedOld) =
-            if alignMaxChanged > 0.0 then
+        // 머리 모드: 본문을 건너뛰어 두 문서의 정의 경계·키만 싸게 얻습니다. 어떤 오류든 나면 ValueNone 이고,
+        // 아래의 전체 경로가 원래 렉서·훑기로 다시 해서 원래 오류 메시지를 냅니다.
+        // 빠른 경로: old 는 머리 모드로 정의 경계·키만 얻고(본문은 건너뜀), new 는 그 경계에 맞춰 바뀐 구간만
+        // 렉싱합니다. 맞추기를 포기하면 new 도 머리 모드로 준비합니다. 어떤 오류든 나면 ValueNone 이고,
+        // 아래의 전체 경로가 원래 렉서·훑기로 다시 해서 원래 오류 메시지를 냅니다.
+        // 맞추기를 포기할 만큼 촘촘하게 바뀌었으면, 아래 전체 경로에서도 맞추기를 건너뛰고 두 문서를 동시에 렉싱합니다.
+        let alignGaveUp = ref false
+        let fast =
+            if not headers then
+                ValueNone
+            else
+                let cores = if oldSrc.Length + newSrc.Length >= parallelThreshold then Environment.ProcessorCount else 1
+                try
+                    let od = prepareHeaders cores plan.Skim chunkSize oldSrc it
+                    lap "prepare old (headers)"
+                    let aligned = if alignMaxChanged > 0.0 then alignNew plan.Skim oldSrc od newSrc it alignMaxChanged else ValueNone
+                    match aligned with
+                    | ValueSome(struct (nt, nd, m)) ->
+                        lap "align new"
+                        ValueSome(struct (struct (new TokenBuffer(1024), od, KeyMap od), struct (nt, nd, KeyMap nd), m))
+                    | ValueNone when alignMaxChanged > 0.0 ->
+                        // 촘촘한 변경: 바뀐 정의를 어차피 거의 다 렉싱해야 하므로 두 문서를 통째로 동시에 렉싱하는
+                        // 아래 경로가 더 빠릅니다.
+                        lap "align new (gave up)"
+                        alignGaveUp.Value <- true
+                        ValueNone
+                    | ValueNone ->
+                        let nd = prepareHeaders cores plan.Skim chunkSize newSrc it
+                        lap "prepare new (headers)"
+                        ValueSome(struct (struct (new TokenBuffer(1024), od, KeyMap od), struct (new TokenBuffer(1024), nd, KeyMap nd), null))
+                with _ ->
+                    ValueNone
+        /// 준비된 두 문서로 묶음 비교 → 토큰 붙이기 → 바뀐 정의 파싱 → diff 를 합니다. 토큰 버퍼는 여기서 돌려줍니다.
+        let finish (struct (struct (oldTokens: TokenBuffer, oldDefs: DefSpan[], oldMap: KeyMap), struct (newTokens: TokenBuffer, newDefs: DefSpan[], newMap: KeyMap), matchedOld: int[])) : DiffResult =
+            lap "prepare (lex + skim + key map)"
+            try
+                let oldChanged = Array.zeroCreate<bool> oldDefs.Length
+                let newChanged = Array.zeroCreate<bool> newDefs.Length
+                let compareSlot (slot: int) =
+                    let oh = oldMap.HeadAt slot
+                    if oh >= 0 then
+                        let key = oldMap.KeyAt slot
+                        let nh = newMap.Find key
+                        if nh < 0 then
+                            markGroup oldChanged oldMap.Next oh
+                        elif key = Skim.AlwaysParseKey || not (sameGroup matchedOld oldSrc oldDefs oldMap.Next oh newSrc newDefs newMap.Next nh) then
+                            markGroup oldChanged oldMap.Next oh
+                            markGroup newChanged newMap.Next nh
+                // 맞춘 정보가 없고 문서가 크면 memcmp 가 많으므로 슬롯을 나눠 동시에 비교합니다.
+                // 묶음끼리는 정의가 겹치지 않아 changed 배열의 서로 다른 칸만 씁니다.
+                if isNull matchedOld && oldSrc.Length >= ParallelLexBytes then
+                    let parts = Environment.ProcessorCount
+                    let per = (oldMap.Capacity + parts - 1) / parts
+                    Parallel.For(0, parts, fun c -> for slot in c * per .. min oldMap.Capacity ((c + 1) * per) - 1 do compareSlot slot) |> ignore
+                else
+                    for slot in 0 .. oldMap.Capacity - 1 do
+                        compareSlot slot
+                for slot in 0 .. newMap.Capacity - 1 do
+                    let nh = newMap.HeadAt slot
+                    if nh >= 0 && oldMap.Find(newMap.KeyAt slot) < 0 then markGroup newChanged newMap.Next nh
+                lap "compare groups"
+                // 토큰이 없는 정의(맞춘 정의, 머리 모드 정의) 중 파싱할 것만 렉싱합니다.
+                attachTokens plan.Skim chunkSize oldSrc it oldTokens oldDefs oldChanged
+                attachTokens plan.Skim chunkSize newSrc it newTokens newDefs newChanged
+                if oldTokens.Count = 0 then oldTokens.Add(Token.pack TokenKind.Eof oldSrc.Length 0)
+                if newTokens.Count = 0 then newTokens.Add(Token.pack TokenKind.Eof newSrc.Length 0)
+                lap "lex changed"
+                let oldRanges = ranges oldDefs oldChanged
+                let newRanges = ranges newDefs newChanged
+                let parseOld () = plan.Parse it oldSrc oldTokens oldRanges oldMap
+                // 바뀐 부분이 크면 new 쪽을 다른 스레드에서 따로 인터너를 써서 파싱하고 id 를 옮깁니다.
+                let tokenCount (rs: struct (int * int)[]) = rs |> Array.sumBy (fun struct (s, e) -> e - s)
+                if tokenCount oldRanges + tokenCount newRanges >= parallelParseTokens then
+                    let task =
+                        Task.Run(fun () -> plan.Parse (Interner()) newSrc newTokens newRanges newMap)
+                    let a =
+                        try
+                            Ok(parseOld ())
+                        with e ->
+                            Error e
+                    let b =
+                        try
+                            Ok(task.GetAwaiter().GetResult())
+                        with e ->
+                            Error e
+                    // 전체 diff 와 같은 순서(old 먼저)로 오류를 냅니다.
+                    match a, b with
+                    | Ok a, Ok b ->
+                        lap "parse changed (parallel)"
+                        let b = plan.Remap b it
+                        lap "remap"
+                        let r = plan.Diff a b
+                        lap "diff"
+                        r
+                    | Error e, _
+                    | _, Error e ->
+                        ExceptionDispatchInfo.Capture(e).Throw()
+                        Unchecked.defaultof<_>
+                else
+                    let a = parseOld ()
+                    let b = plan.Parse it newSrc newTokens newRanges newMap
+                    lap "parse changed"
+                    let r = plan.Diff a b
+                    lap "diff"
+                    r
+            finally
+                oldTokens.Dispose()
+                newTokens.Dispose()
+
+        /// 전체 경로: 원래 렉서·훑기로 두 문서를 준비합니다(맞추기가 켜져 있고 포기하지 않았으면 old 통째 + new 맞추기).
+        let fullPrepare () =
+            if alignMaxChanged > 0.0 && not alignGaveUp.Value then
                 // old 만 통째로(코어를 전부 써서) 준비하고, new 는 old 에 맞추며 바뀐 구간만 렉싱합니다.
                 let struct (ot, od) = prepareDefsWith Environment.ProcessorCount plan.Skim chunkSize oldSrc it
                 let a = struct (ot, od, KeyMap od)
@@ -493,64 +703,31 @@ module internal Incremental =
                         t.Dispose()
                         reraise ()
                 struct (a, b, null)
-        lap "prepare (lex + skim + key map)"
-        try
-            let oldChanged = Array.zeroCreate<bool> oldDefs.Length
-            let newChanged = Array.zeroCreate<bool> newDefs.Length
-            for slot in 0 .. oldMap.Capacity - 1 do
-                let oh = oldMap.HeadAt slot
-                if oh >= 0 then
-                    let key = oldMap.KeyAt slot
-                    let nh = newMap.Find key
-                    if nh < 0 then
-                        markGroup oldChanged oldMap.Next oh
-                    elif key = Skim.AlwaysParseKey || not (sameGroup matchedOld oldSrc oldDefs oldMap.Next oh newSrc newDefs newMap.Next nh) then
-                        markGroup oldChanged oldMap.Next oh
-                        markGroup newChanged newMap.Next nh
-            for slot in 0 .. newMap.Capacity - 1 do
-                let nh = newMap.HeadAt slot
-                if nh >= 0 && oldMap.Find(newMap.KeyAt slot) < 0 then markGroup newChanged newMap.Next nh
-            lap "compare groups"
-            lexMatched newSrc newTokens newDefs newChanged
-            let oldRanges = ranges oldDefs oldChanged
-            let newRanges = ranges newDefs newChanged
-            let parseOld () = plan.Parse it oldSrc oldTokens oldRanges oldMap
-            // 바뀐 부분이 크면 new 쪽을 다른 스레드에서 따로 인터너를 써서 파싱하고 id 를 옮깁니다.
-            let tokenCount (rs: struct (int * int)[]) = rs |> Array.sumBy (fun struct (s, e) -> e - s)
-            if tokenCount oldRanges + tokenCount newRanges >= parallelParseTokens then
-                let task =
-                    Task.Run(fun () -> plan.Parse (Interner()) newSrc newTokens newRanges newMap)
-                let a =
-                    try
-                        Ok(parseOld ())
-                    with e ->
-                        Error e
-                let b =
-                    try
-                        Ok(task.GetAwaiter().GetResult())
-                    with e ->
-                        Error e
-                // 전체 diff 와 같은 순서(old 먼저)로 오류를 냅니다.
-                match a, b with
-                | Ok a, Ok b ->
-                    lap "parse changed (parallel)"
-                    let b = plan.Remap b it
-                    lap "remap"
-                    let r = plan.Diff a b
-                    lap "diff"
-                    r
-                | Error e, _
-                | _, Error e ->
-                    ExceptionDispatchInfo.Capture(e).Throw()
-                    Unchecked.defaultof<_>
-            else
-                let a = parseOld ()
-                let b = plan.Parse it newSrc newTokens newRanges newMap
-                lap "parse changed"
-                let r = plan.Diff a b
-                lap "diff"
-                r
-        finally
-            oldTokens.Dispose()
-            newTokens.Dispose()
 
+        /// 머리 모드로 두 문서를 준비합니다(맞추기 없이). 통째 경로가 바뀌지 않은 정의 본문의 오류로 실패했을 때,
+        /// 기본 모드의 동작(그런 본문은 검사하지 않음)을 변경 밀도와 상관없이 지키려고 다시 시도할 때 씁니다.
+        let headersPrepare () =
+            let cores = if oldSrc.Length + newSrc.Length >= parallelThreshold then Environment.ProcessorCount else 1
+            let od = prepareHeaders cores plan.Skim chunkSize oldSrc it
+            let nd = prepareHeaders cores plan.Skim chunkSize newSrc it
+            struct (struct (new TokenBuffer(1024), od, KeyMap od), struct (new TokenBuffer(1024), nd, KeyMap nd), (null: int[]))
+
+        match fast with
+        | ValueSome r -> finish r
+        | ValueNone when headers && alignGaveUp.Value ->
+            // 촘촘한 변경: 두 문서를 통째로 동시에 렉싱하는 쪽이 빠릅니다. 실패하면(바뀌지 않은 정의 본문의 오류 등)
+            // 머리 모드로 다시 해서 기본 모드의 동작을 지킵니다. 머리 모드 준비마저 실패하면 원래 오류를 냅니다.
+            try
+                finish (fullPrepare ())
+            with original ->
+                let prepared =
+                    try
+                        ValueSome(headersPrepare ())
+                    with _ ->
+                        ValueNone
+                match prepared with
+                | ValueSome r -> finish r
+                | ValueNone ->
+                    ExceptionDispatchInfo.Capture(original).Throw()
+                    Unchecked.defaultof<_>
+        | ValueNone -> finish (fullPrepare ())
