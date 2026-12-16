@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/GraphDiff.Core/GraphDiff.Core.fsproj" />
+    <Project Path="src/GraphDiff.Cli/GraphDiff.Cli.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/GraphDiff.Tests/GraphDiff.Tests.fsproj" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/GraphDiff.Bench/GraphDiff.Bench.fsproj" />
+  </Folder>
+</Solution>

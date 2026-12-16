@@ -16,3 +16,8 @@ bin
 .fake
 
 # End of https://www.toptal.com/developers/gitignore/api/fsharp
+
+### graphdiff ###
+BenchmarkDotNet.Artifacts/
+bench/data/
+*.nupkg

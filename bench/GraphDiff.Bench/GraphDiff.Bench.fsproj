@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <Optimize>true</Optimize>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NoWarn>$(NoWarn);FS3370</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Synthetic.fs" />
+    <Compile Include="Data.fs" />
+    <Compile Include="Benchmarks.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+    <PackageReference Include="GraphQL-Parser" Version="9.5.1" />
+    <PackageReference Include="HotChocolate.Language" Version="16.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/GraphDiff.Core/GraphDiff.Core.fsproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>graphdiff</AssemblyName>
+    <RootNamespace>GraphDiff.Cli</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TieredPGO>true</TieredPGO>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>graphdiff</ToolCommandName>
+    <PackageId>graphdiff</PackageId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Output.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../GraphDiff.Core/GraphDiff.Core.fsproj" />
+  </ItemGroup>
+
+</Project>
