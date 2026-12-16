@@ -3,6 +3,8 @@ namespace GraphDiff.Core
 open System
 open System.Runtime.ExceptionServices
 open System.Threading.Tasks
+open System.Numerics
+open System.Runtime.CompilerServices
 
 /// 바뀐 정의만 파싱하는 증분 diff 엔진입니다. 스키마·쿼리가 각자 훑기·파싱·remap·diff 를 꽂아 씁니다.
 ///
@@ -13,6 +15,9 @@ open System.Threading.Tasks
 /// 바이트가 같으면 뜻도 같으므로 건너뛰어도 결과가 같습니다. 바이트가 달라도(들여쓰기만 바뀜 등)
 /// 뜻이 같을 수 있지만, 그런 묶음은 파싱해 비교하므로 역시 결과가 같습니다.
 module internal Incremental =
+    /// 진단용: null 이 아니면 run 이 단계마다 (단계 이름, 시작부터 걸린 ms) 를 넘깁니다.
+    let mutable Trace: Action<string, float> = null
+
     /// 문서 하나를 훑어 최상위 정의 경계를 찾는 함수입니다(Skim.schema, Skim.query).
     type Skim = Source -> TokenBuffer -> Interner -> DefSpan[]
 
@@ -23,6 +28,10 @@ module internal Incremental =
     /// 두 문서에서 바뀐 정의의 토큰이 합쳐 이만큼 넘으면 old·new 를 동시에 파싱합니다.
     [<Literal>]
     let ParallelParseTokens = 20_000
+
+    /// new 를 old 에 맞추다가 바뀐 바이트가 new 의 이 비율을 넘으면 그만두고 new 를 통째로 준비합니다.
+    [<Literal>]
+    let AlignMaxChanged = 0.2
 
     /// 조각 하나의 최소 크기입니다. 이보다 작게 쪼개면 스레드 비용이 이득보다 큽니다.
     [<Literal>]
@@ -58,8 +67,8 @@ module internal Incremental =
     /// 경계는 추측입니다. 경계가 블록 문자열 안이거나 정의 가운데라면 앞 조각이 반드시
     /// "끝나지 않은 문자열/정의" 오류를 내므로(앞 조각이 오류 없이 끝났다면 그 자리는 문자열 밖, 정의 사이입니다)
     /// 그때는 처음부터 순차로 다시 합니다. 진짜 문법 오류도 순차 경로가 원래 위치로 알려 줍니다.
-    let prepareDefs (skim: Skim) (chunkSize: int) (src: Source) (interner: Interner) =
-        let chunks = min (max 1 (Environment.ProcessorCount / 2)) (src.Length / chunkSize)
+    let prepareDefsWith (maxChunks: int) (skim: Skim) (chunkSize: int) (src: Source) (interner: Interner) =
+        let chunks = min (max 1 maxChunks) (src.Length / chunkSize)
         if chunks < 2 then
             prepareSequential skim src interner
         else
@@ -146,11 +155,244 @@ module internal Incremental =
         /// key 묶음의 머리. 없으면 -1.
         member _.Find(key: uint64) = heads[slotOf key]
 
+    /// 두 문서를 동시에 준비할 때는 코어를 반씩 나눠 씁니다.
     let prepare (skim: Skim) (chunkSize: int) (src: Source) (interner: Interner) =
-        let struct (tokens, defs) = prepareDefs skim chunkSize src interner
+        let struct (tokens, defs) = prepareDefsWith (Environment.ProcessorCount / 2) skim chunkSize src interner
         struct (tokens, defs, KeyMap defs)
 
-    let sameGroup (oldSrc: Source) (oldDefs: DefSpan[]) (oldNext: int[]) (oa: int) (newSrc: Source) (newDefs: DefSpan[]) (newNext: int[]) (nb: int) =
+    // ---- new 를 old 에 맞추기 ----------------------------------------------------
+
+    let inline private isWs (b: byte) = b = 32uy || b = 10uy || b = 13uy || b = 9uy || b = 44uy
+
+    [<Literal>]
+    let private AnchorBytes = 32
+
+    /// 세그먼트 앞부분 해시. 32바이트면 8바이트 읽기 네 번을 섞고, 더 짧으면 바이트 루프 해시를 씁니다.
+    let private anchorHash (buf: byte[]) (pos: int) (len: int) : uint64 =
+        if len = AnchorBytes then
+            let a = Unsafe.ReadUnaligned<uint64>(&buf[pos])
+            let b = Unsafe.ReadUnaligned<uint64>(&buf[pos + 8])
+            let c = Unsafe.ReadUnaligned<uint64>(&buf[pos + 16])
+            let d = Unsafe.ReadUnaligned<uint64>(&buf[pos + 24])
+            let mutable h = (a * 0x9E3779B97F4A7C15UL) ^^^ BitOperations.RotateLeft(b * 0xC2B2AE3D27D4EB4FUL, 17)
+            h <- h ^^^ BitOperations.RotateLeft(c * 0x165667B19E3779F9UL, 31) ^^^ BitOperations.RotateLeft(d * 0xFF51AFD7ED558CCDUL, 47)
+            h <- (h ^^^ (h >>> 33)) * 0xC4CEB9FE1A85EC53UL
+            h ^^^ (h >>> 29)
+        else
+            Interner.Hash64(buf, pos, len) ^^^ uint64 len
+
+    /// 맞춘 new 정의는 토큰이 아직 없습니다(파싱이 필요해지면 그때 렉싱).
+    [<Literal>]
+    let NoTokens = -1
+
+    /// new 를 old 의 세그먼트(정의 하나 + 뒤따르는 공백·주석)에 앞에서부터 맞춰 나가며, 어긋난 구간만
+    /// 렉싱·훑기합니다. old 는 이미 다 훑은 상태여야 합니다.
+    ///
+    /// 맞추기가 옳은 이유: 세그먼트는 렉서가 중립 상태(문자열·주석 밖, 정의 사이)에서 시작하는 자리입니다.
+    /// new 에서 중립 상태인 자리부터 old 세그먼트와 바이트가 같으면, 렉싱 결과도 같고 끝에서도 중립입니다
+    /// (끝 바이트가 공백이라 뒤 토큰과 붙지도 않습니다). 어긋난 구간은 실제로 렉싱·훑기해 경계에서 오류 없이
+    /// 끝나야만 받아들입니다. 그러니 경계가 블록 문자열 안에 떨어지는 경우는 걸러집니다.
+    ///
+    /// 바뀐 바이트가 maxChanged(비율)를 넘거나 다시 맞출 자리를 못 찾으면 ValueNone 을 돌려주고,
+    /// 호출한 쪽이 new 를 통째로 준비합니다.
+    /// 돌려주는 값: (바뀐 구간 토큰, new 정의, 맞춘 old 정의 인덱스(바뀐 구간 정의는 -1)).
+    let alignNew (skim: Skim) (oldSrc: Source) (oldDefs: DefSpan[]) (newSrc: Source) (interner: Interner) (maxChanged: float) =
+        let ob = oldSrc.Bytes
+        let nb = newSrc.Bytes
+        let olen = oldSrc.Length
+        let nlen = newSrc.Length
+        let n = oldDefs.Length
+        let segStart (i: int) = oldDefs[i].ByteStart
+        let segEnd (i: int) = if i + 1 < n then oldDefs[i + 1].ByteStart else olen
+
+        let segOk (i: int) (pn: int) =
+            let s = segStart i
+            let e = segEnd i
+            let len = e - s
+            pn + len <= nlen
+            && (isWs ob[e - 1] || (e = olen && pn + len = nlen))
+            && MemoryExtensions.SequenceEqual(ReadOnlySpan<byte>(ob, s, len), ReadOnlySpan<byte>(nb, pn, len))
+
+        // 세그먼트 앞부분(32바이트, 더 짧으면 전체) 해시 → 그 앞부분을 가진 세그먼트들(오름차순 체인).
+        // 다시 맞출 자리를 찾을 때만 쓰므로 처음 어긋날 때 만듭니다. 할당은 배열 넷뿐입니다.
+        let anchorLen (i: int) = min AnchorBytes (segEnd i - segStart i)
+        let anchorCap = ref 0
+        let anchorKeys: uint64[] ref = ref null
+        let anchorHead: int[] ref = ref null
+        let anchorNext = if n > 0 then Array.create n -1 else [||]
+        let buildAnchors () =
+            let mutable cap = 16
+            while cap < n * 2 do
+                cap <- cap * 2
+            anchorCap.Value <- cap
+            let keys = Array.zeroCreate<uint64> cap
+            let heads = Array.create cap -1
+            let tails = Array.zeroCreate<int> cap
+            for i in 0 .. n - 1 do
+                let h = anchorHash ob (segStart i) (anchorLen i)
+                let mutable slot = int (h >>> 3) &&& (cap - 1)
+                while heads[slot] >= 0 && keys[slot] <> h do
+                    slot <- (slot + 1) &&& (cap - 1)
+                if heads[slot] < 0 then
+                    keys[slot] <- h
+                    heads[slot] <- i
+                else
+                    anchorNext[tails[slot]] <- i
+                tails[slot] <- i
+            anchorKeys.Value <- keys
+            anchorHead.Value <- heads
+
+        let tokens = new TokenBuffer(1024)
+        let defs = ResizeArray<DefSpan>(n + 16)
+        let matched = ResizeArray<int>(n + 16)
+        let changedBytes = ref 0
+
+        /// [rs, q) 를 렉싱·훑기해 붙입니다. 경계에서 깨끗하게 끝나지 않으면 false.
+        let region (rs: int) (q: int) =
+            if q <= rs then
+                true
+            else
+                let t =
+                    try
+                        let t = Lexer.tokenizeRange newSrc rs q
+                        try
+                            ValueSome(struct (t, skim newSrc t interner))
+                        with _ ->
+                            t.Dispose()
+                            ValueNone
+                    with _ ->
+                        ValueNone
+                match t with
+                | ValueNone -> false
+                | ValueSome(struct (t, ds)) ->
+                    let offset = tokens.Count
+                    tokens.AddRange(t, t.Count) // Eof 까지 넣어 구간을 서로 떼어 둡니다.
+                    t.Dispose()
+                    for d in ds do
+                        defs.Add { d with FirstToken = d.FirstToken + offset; EndToken = d.EndToken + offset }
+                        matched.Add -1
+                    changedBytes.Value <- changedBytes.Value + (q - rs)
+                    true
+
+        /// q 에서 시작하는 앞부분(길이 len)과 같은 해시를 가진 old 세그먼트 체인의 머리. 없으면 -1.
+        let candidates (q: int) (len: int) =
+            if len > 0 && q + len <= nlen then
+                let h = anchorHash nb q len
+                let keys = anchorKeys.Value
+                let heads = anchorHead.Value
+                let mask = anchorCap.Value - 1
+                let mutable slot = int (h >>> 3) &&& mask
+                while heads[slot] >= 0 && keys[slot] <> h do
+                    slot <- (slot + 1) &&& mask
+                heads[slot]
+            else
+                -1
+
+        let nextLine (q: int) =
+            let rel = MemoryExtensions.IndexOf(ReadOnlySpan<byte>(nb, q, nlen - q), 10uy)
+            if rel < 0 then nlen else q + rel + 1
+
+        let mutable ok = true
+        let mutable i = 0
+        let mutable pn = 0
+        // 맨 앞 공백·주석. 같으면 pending = -1(맞추는 중), 다르면 0 부터 바뀐 구간.
+        let lead = if n > 0 then segStart 0 else olen
+        let mutable pending = 0
+        if lead <= nlen
+           && (lead = 0 || isWs ob[lead - 1])
+           && MemoryExtensions.SequenceEqual(ReadOnlySpan<byte>(ob, 0, lead), ReadOnlySpan<byte>(nb, 0, lead)) then
+            pn <- lead
+            pending <- -1
+        while ok && i < n && pn < nlen do
+            let mutable advanced = false
+            if pending < 0 then
+                // 공통 접두 길이를 벡터화된 비교 한 번으로 재고, 그 안에 통째로 든 세그먼트를 모두 받아들입니다.
+                let o0 = segStart i
+                let maxLen = min (olen - o0) (nlen - pn)
+                let common = MemoryExtensions.CommonPrefixLength(ReadOnlySpan<byte>(ob, o0, maxLen), ReadOnlySpan<byte>(nb, pn, maxLen))
+                let limit = o0 + common
+                let mutable go = true
+                while go && i < n do
+                    let s0 = segStart i
+                    let e0 = segEnd i
+                    if e0 <= limit && (isWs ob[e0 - 1] || (e0 = olen && pn + (e0 - s0) = nlen)) then
+                        let d = oldDefs[i]
+                        let delta = pn - s0
+                        defs.Add { d with ByteStart = d.ByteStart + delta; ByteEnd = d.ByteEnd + delta; FirstToken = NoTokens; EndToken = NoTokens }
+                        matched.Add i
+                        pn <- pn + (e0 - s0)
+                        i <- i + 1
+                        advanced <- true
+                    else
+                        go <- false
+            if advanced then
+                ()
+            else
+                if isNull anchorHead.Value then buildAnchors ()
+                // 바뀐 구간 rs.. 의 끝을 찾습니다: 줄 시작 q 마다 앞부분이 맞는 old 세그먼트 j(>= i)를 찾고,
+                // 세그먼트 전체가 같으며 [rs, q) 가 깨끗하게 훑어지면 받아들입니다.
+                let rs = if pending >= 0 then pending else pn
+                let mutable q = rs
+                let mutable found = false
+                let mutable failures = 0
+                while not found && ok && q < nlen do
+                    if q = 0 || nb[q - 1] = 10uy then
+                        let lineLen = nextLine q - q
+                        // 32 바이트 앞부분, 그리고 그보다 짧은 세그먼트를 위해 이 줄 길이의 앞부분을 봅니다.
+                        let mutable tried = false
+                        for len in [| AnchorBytes; (if lineLen < AnchorBytes then lineLen else 0) |] do
+                            let mutable j = if len > 0 then candidates q len else -1
+                            while not found && not tried && j >= 0 do
+                                // pending < 0 이면 세그먼트 i 는 이미 pn 에서 안 맞았습니다.
+                                if j >= i && anchorLen j = len && not (j = i && q = pn && pending < 0) && segOk j q then
+                                    tried <- true
+                                    if region rs q then
+                                        found <- true
+                                        i <- j
+                                        pn <- q
+                                        pending <- -1
+                                    else
+                                        failures <- failures + 1
+                                        if failures > 8 then ok <- false
+                                j <- anchorNext[j]
+                    if not found then
+                        q <- nextLine q
+                        if float (q - rs) > maxChanged * float nlen then ok <- false
+                if ok && not found then
+                    // 끝까지 다시 맞출 자리가 없으면 나머지를 통째로 렉싱합니다.
+                    if region rs nlen then
+                        pn <- nlen
+                        i <- n
+                        pending <- -1
+                    else
+                        ok <- false
+            // 바뀐 양이 전체 기준을 넘거나, 앞부분(64 KB 이상)을 보니 바뀐 비율이 기준을 넘으면 일찍 포기합니다.
+            // 촘촘하게 바뀐 문서에서 맞추기에 시간을 버리지 않으려는 것입니다.
+            if float changedBytes.Value > maxChanged * float nlen
+               || (pn > 65536 && float changedBytes.Value > maxChanged * float pn) then
+                ok <- false
+        // old 가 먼저 끝났으면 new 의 나머지를 렉싱합니다(덧붙은 정의 또는 공백).
+        if ok && pn < nlen then
+            let rs = if pending >= 0 then pending else pn
+            if not (region rs nlen) then ok <- false
+        if ok then
+            tokens.Add(Token.pack TokenKind.Eof nlen 0)
+            ValueSome(struct (tokens, defs.ToArray(), matched.ToArray()))
+        else
+            tokens.Dispose()
+            ValueNone
+
+    /// 맞춘 new 정의 중 파싱이 필요한 것들을 그 자리에서 렉싱해 토큰 버퍼 끝에 붙입니다.
+    /// 정의 하나는 중립 자리에서 시작하므로 따로 렉싱해도 문서 안에서와 토큰이 같습니다.
+    let lexMatched (src: Source) (tokens: TokenBuffer) (defs: DefSpan[]) (changed: bool[]) =
+        for k in 0 .. defs.Length - 1 do
+            if changed[k] && defs[k].FirstToken = NoTokens then
+                use t = Lexer.tokenizeRange src defs[k].ByteStart defs[k].ByteEnd
+                let offset = tokens.Count
+                tokens.AddRange(t, t.Count)
+                defs[k] <- { defs[k] with FirstToken = offset; EndToken = offset + t.Count - 1 }
+
+    let sameGroup (matchedOld: int[]) (oldSrc: Source) (oldDefs: DefSpan[]) (oldNext: int[]) (oa: int) (newSrc: Source) (newDefs: DefSpan[]) (newNext: int[]) (nb: int) =
         let mutable i = oa
         let mutable j = nb
         let mutable same = true
@@ -161,7 +403,9 @@ module internal Incremental =
             let b = newDefs[j]
             if not a.IsExtension then definitions <- definitions + 1
             same <-
-                a.IsExtension = b.IsExtension
+                // 맞추기로 old 정의 i 와 바이트가 같다고 이미 확인한 정의는 memcmp 를 다시 하지 않습니다.
+                (not (isNull matchedOld) && matchedOld[j] = i && a.Kind = kind)
+                || a.IsExtension = b.IsExtension
                 && a.Kind = kind
                 && b.Kind = kind
                 && a.ByteEnd - a.ByteStart = b.ByteEnd - b.ByteStart
@@ -194,12 +438,35 @@ module internal Incremental =
           Remap: 'Doc -> Interner -> 'Doc
           Diff: 'Doc -> 'Doc -> DiffResult }
 
-    /// 병렬화 기준을 정해 diff 합니다. 테스트가 작은 입력으로 모든 경로(조각 나누기, 동시 파싱)를 타게 할 때 씁니다.
-    let run (plan: Plan<'Doc>) (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (oldSrc: Source) (newSrc: Source) : DiffResult =
+    /// 병렬화 기준을 정해 diff 합니다. 테스트가 작은 입력으로 모든 경로(조각 나누기, 맞추기, 동시 파싱)를 타게 할 때 씁니다.
+    /// alignMaxChanged 가 0 이하이면 맞추기를 쓰지 않고 두 문서를 모두 통째로 준비합니다.
+    let run (plan: Plan<'Doc>) (chunkSize: int) (parallelThreshold: int) (parallelParseTokens: int) (alignMaxChanged: float) (oldSrc: Source) (newSrc: Source) : DiffResult =
         let prepare = prepare plan.Skim chunkSize
+        let trace = Trace
+        let sw = if isNull trace then null else Diagnostics.Stopwatch.StartNew()
+        let lap (label: string) = if not (isNull trace) then trace.Invoke(label, sw.Elapsed.TotalMilliseconds)
         let it = Interner()
-        let struct (oldTokens, oldDefs, oldMap), struct (newTokens, newDefs, newMap) =
-            if oldSrc.Length + newSrc.Length >= parallelThreshold then
+        let struct (struct (oldTokens, oldDefs, oldMap), struct (newTokens, newDefs, newMap), matchedOld) =
+            if alignMaxChanged > 0.0 then
+                // old 만 통째로(코어를 전부 써서) 준비하고, new 는 old 에 맞추며 바뀐 구간만 렉싱합니다.
+                let struct (ot, od) = prepareDefsWith Environment.ProcessorCount plan.Skim chunkSize oldSrc it
+                let a = struct (ot, od, KeyMap od)
+                lap "prepare old"
+                match alignNew plan.Skim oldSrc od newSrc it alignMaxChanged with
+                | ValueSome(struct (nt, nd, m)) ->
+                    lap "align new"
+                    struct (a, struct (nt, nd, KeyMap nd), m)
+                | ValueNone ->
+                    lap "align new (gave up)"
+                    let b =
+                        try
+                            let struct (nt, nd) = prepareDefsWith Environment.ProcessorCount plan.Skim chunkSize newSrc it
+                            struct (nt, nd, KeyMap nd)
+                        with _ ->
+                            ot.Dispose()
+                            reraise ()
+                    struct (a, b, null)
+            elif oldSrc.Length + newSrc.Length >= parallelThreshold then
                 // Skim 은 인터너를 읽기만 하므로(키워드 비교) 여러 스레드가 같이 써도 됩니다.
                 let task = Task.Run(fun () -> prepare oldSrc it)
                 let b =
@@ -210,7 +477,7 @@ module internal Incremental =
                 // 전체 diff 와 같은 순서(old 먼저)로 오류를 냅니다.
                 let a = task.GetAwaiter().GetResult()
                 match b with
-                | Ok b -> a, b
+                | Ok b -> struct (a, b, null)
                 | Error e ->
                     let struct (t, _, _) = a
                     t.Dispose()
@@ -225,7 +492,8 @@ module internal Incremental =
                         let struct (t, _, _) = a
                         t.Dispose()
                         reraise ()
-                a, b
+                struct (a, b, null)
+        lap "prepare (lex + skim + key map)"
         try
             let oldChanged = Array.zeroCreate<bool> oldDefs.Length
             let newChanged = Array.zeroCreate<bool> newDefs.Length
@@ -236,12 +504,14 @@ module internal Incremental =
                     let nh = newMap.Find key
                     if nh < 0 then
                         markGroup oldChanged oldMap.Next oh
-                    elif key = Skim.AlwaysParseKey || not (sameGroup oldSrc oldDefs oldMap.Next oh newSrc newDefs newMap.Next nh) then
+                    elif key = Skim.AlwaysParseKey || not (sameGroup matchedOld oldSrc oldDefs oldMap.Next oh newSrc newDefs newMap.Next nh) then
                         markGroup oldChanged oldMap.Next oh
                         markGroup newChanged newMap.Next nh
             for slot in 0 .. newMap.Capacity - 1 do
                 let nh = newMap.HeadAt slot
                 if nh >= 0 && oldMap.Find(newMap.KeyAt slot) < 0 then markGroup newChanged newMap.Next nh
+            lap "compare groups"
+            lexMatched newSrc newTokens newDefs newChanged
             let oldRanges = ranges oldDefs oldChanged
             let newRanges = ranges newDefs newChanged
             let parseOld () = plan.Parse it oldSrc oldTokens oldRanges oldMap
@@ -262,7 +532,13 @@ module internal Incremental =
                         Error e
                 // 전체 diff 와 같은 순서(old 먼저)로 오류를 냅니다.
                 match a, b with
-                | Ok a, Ok b -> plan.Diff a (plan.Remap b it)
+                | Ok a, Ok b ->
+                    lap "parse changed (parallel)"
+                    let b = plan.Remap b it
+                    lap "remap"
+                    let r = plan.Diff a b
+                    lap "diff"
+                    r
                 | Error e, _
                 | _, Error e ->
                     ExceptionDispatchInfo.Capture(e).Throw()
@@ -270,7 +546,10 @@ module internal Incremental =
             else
                 let a = parseOld ()
                 let b = plan.Parse it newSrc newTokens newRanges newMap
-                plan.Diff a b
+                lap "parse changed"
+                let r = plan.Diff a b
+                lap "diff"
+                r
         finally
             oldTokens.Dispose()
             newTokens.Dispose()

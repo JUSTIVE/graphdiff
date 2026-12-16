@@ -22,8 +22,11 @@ let assertSame (oldText: string) (newText: string) =
     // 작은 조각은 경계를 블록 문자열·정의 가운데에 자주 떨어뜨려 추측 실패 → 순차 경로도 함께 검증합니다.
     let variants =
         [ "default", (fun a b -> SchemaIncremental.diff a b)
-          "sequential", SchemaIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue
-          "forced parallel", SchemaIncremental.diffWith 48 0 0 ]
+          "sequential, no align", SchemaIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue 0.0
+          "forced parallel, no align", SchemaIncremental.diffWith 48 0 0 0.0
+          "align, sequential", SchemaIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue 1.0
+          "align, forced parallel", SchemaIncremental.diffWith 48 0 0 1.0
+          "align, give up early", SchemaIncremental.diffWith 48 0 0 0.0001 ]
     for name, f in variants do
         let inc = outcome (fun () -> f (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
         if full <> inc then
@@ -139,8 +142,11 @@ let assertSameQuery (oldText: string) (newText: string) =
     let full = outcome (fun () -> QueryIncremental.diffFull (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
     let variants =
         [ "default", (fun a b -> QueryIncremental.diff a b)
-          "sequential", QueryIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue
-          "forced parallel", QueryIncremental.diffWith 48 0 0 ]
+          "sequential, no align", QueryIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue 0.0
+          "forced parallel, no align", QueryIncremental.diffWith 48 0 0 0.0
+          "align, sequential", QueryIncremental.diffWith Int32.MaxValue Int32.MaxValue Int32.MaxValue 1.0
+          "align, forced parallel", QueryIncremental.diffWith 48 0 0 1.0
+          "align, give up early", QueryIncremental.diffWith 48 0 0 0.0001 ]
     for name, f in variants do
         let inc = outcome (fun () -> f (Source.OfString(oldText, "old")) (Source.OfString(newText, "new")))
         if full <> inc then
