@@ -1,0 +1,35 @@
+namespace graphdiff
+
+/// 렉서는 64바이트 블록을 통째로 벡터에 올리므로, 끝 경계를 따로 검사하지 않도록 입력 뒤에 공백을 덧댑니다.
+/// 공백은 어떤 토큰도 이어 붙이지 않으므로 패딩을 읽어도 결과가 바뀌지 않습니다.
+pub const PAD: u64 = 128
+
+/// id 자리에 값이 없다는 표시입니다.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// 문법 오류입니다. message 는 `이름:줄:열: 까닭` 꼴로 다 만들어져 있습니다.
+pub struct SyntaxError { pub message: str }
+
+/// 파싱할 UTF-8 입력입니다. bytes 는 패딩까지 포함하고 앞의 len 바이트만 입력입니다.
+pub struct Source {
+    pub bytes: std.bytes.Bytes
+    pub len: u64
+    pub name: str
+}
+
+/// 버퍼를 그대로 받아 뒤에 패딩만 붙입니다. 용량에 PAD 만큼 여유가 있으면 복사하지 않습니다.
+pub fn Source.from_buffer(move data: std.bytes.Bytes, name: str) -> Source {
+    let len = data.len()
+    data.resize(len + PAD, ' ')
+    Source { bytes: move data, len, name: name.clone() }
+}
+
+/// 오프셋을 1부터 세는 줄·열로 바꿔 오류를 만듭니다. 오류를 낼 때만 부르므로 느려도 됩니다.
+@cold
+pub fn Source.error(s: Source, message: str, offset: u64) -> SyntaxError {
+    let off = std.num.min(offset, s.len)
+    let head = s.bytes.view_of()[0..off]
+    let line = head.count_byte('\n') + 1
+    let col = if head.rfind_byte('\n') is .Some(at) { off - at } else { off + 1 }
+    SyntaxError { message: "${s.name}:$line:$col: $message" }
+}

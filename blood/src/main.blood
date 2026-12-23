@@ -1,0 +1,241 @@
+namespace graphdiff
+
+const VERSION: str = "graphdiff 1.0.0 (SIMD on)"
+
+const USAGE: str = """
+    graphdiff — SIMD GraphQL SDL / query diff
+
+    Usage:
+      graphdiff schema <old> <new> [options]   Compare two SDL schemas
+      graphdiff query  <old> <new> [options]   Compare two executable documents
+      graphdiff stats  <file> [--iterations N] [--query]
+                                               Measure lex / parse throughput
+      graphdiff --version
+
+    <old> / <new> are file paths, or '-' for stdin (only one side).
+
+    Options:
+      -f, --format text|json|markdown   Output format (default: text)
+          --fail-on breaking|dangerous|safe|never
+                                        Exit 1 when a change at or above this level exists
+                                        (default: breaking)
+          --no-color                    Disable ANSI colors (also NO_COLOR)
+          --strict                      Fully parse both documents and report every syntax
+                                        error (the default skips bodies of definitions that
+                                        are byte-identical in both documents)
+
+    Exit codes: 0 ok, 1 failing changes found, 2 usage or parse error.
+    """
+
+/// --fail-on never 입니다. 어떤 심각도보다도 큽니다.
+const NEVER: u8 = 3
+
+/// 사용법 오류입니다.
+priv struct UsageError { message: str }
+
+priv struct Options {
+    format: Format
+    fail_on: u8
+    color: bool
+    iterations: u64
+    query: bool
+    strict: bool
+    files: Vec<str>
+}
+
+priv fn parse_format(v: str) -> Format fails { UsageError } {
+    if v == "text" { return .Text }
+    if v == "json" { return .Json }
+    if v == "markdown" || v == "md" { return .Markdown }
+    fail UsageError { message: "unknown format '$v'" }
+}
+
+priv fn parse_fail_on(v: str) -> u8 fails { UsageError } {
+    if v == "breaking" { return BREAKING }
+    if v == "dangerous" { return DANGEROUS }
+    if v == "safe" || v == "any" { return SAFE }
+    if v == "never" || v == "none" { return NEVER }
+    fail UsageError { message: "unknown --fail-on level '$v'" }
+}
+
+priv fn parse_count(v: str) -> u64 fails { UsageError } {
+    let n: u64 = 0
+    let digits: [u8] = v
+    for b in digits {
+        if !is_digit(b) || n > 100_000_000 { fail UsageError { message: "invalid iteration count '$v'" } }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    if n == 0 { fail UsageError { message: "invalid iteration count '$v'" } }
+    n
+}
+
+priv fn parse_options(args: [str], color: bool) -> Options fails { UsageError } {
+    let o = Options { format: .Text, fail_on: BREAKING, color, iterations: 20, query: false, strict: false, files: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let x = args[i]
+        let has_value = i + 1 < args.len()
+        i += 1
+        if (x == "-f" || x == "--format") && has_value {
+            o.format = parse_format(args[i])?
+            i += 1
+        } else if x == "--fail-on" && has_value {
+            o.fail_on = parse_fail_on(args[i])?
+            i += 1
+        } else if (x == "-n" || x == "--iterations") && has_value {
+            o.iterations = parse_count(args[i])?
+            i += 1
+        } else if x == "--no-color" {
+            o.color = false
+        } else if x == "--query" {
+            o.query = true
+        } else if x == "--strict" {
+            o.strict = true
+        } else if x.starts_with("--") {
+            fail UsageError { message: "unknown option '$x'" }
+        } else {
+            o.files.push(x.clone())
+        }
+    }
+    o
+}
+
+/// 파일(또는 '-' 이면 stdin)을 읽습니다. 뒤에 덧댈 패딩까지 한 번에 잡아 다시 복사하지 않습니다.
+priv fn load(path: str) -> Source needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, UsageError } {
+    let data = std.bytes.Bytes.new()
+    let stdin = path == "-"
+    if stdin {
+        while std.sys.Stdio.read_in(mut data)? > 0 {}
+    } else {
+        data.reserve(std.sys.Fs.stat(path)?.len + PAD + 1)
+        std.sys.Fs.read_into(path, mut data)?
+    }
+    // 토큰이 위치를 32비트로 담습니다.
+    if data.len() > 0x7FFF_FFFF { fail UsageError { message: "'$path' is larger than 2 GiB" } }
+    Source.from_buffer(move data, if stdin { "<stdin>" } else { path })
+}
+
+priv fn run_diff<G: Grammar>(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, UsageError, SyntaxError } {
+    if o.files.len() != 2 { fail UsageError { message: "expected two inputs: <old> <new>" } }
+    if o.files[0] == "-" && o.files[1] == "-" { fail UsageError { message: "only one side can be read from stdin" } }
+    let old = load(o.files[0])?
+    let new = load(o.files[1])?
+    let r = if o.strict { diff_strict<G>(old, new)? } else { diff_incremental<G>(old, new, Tuning {})? }
+    let out = std.bytes.Bytes.with_capacity(r.changes.len() * 160 + 256)
+    match o.format {
+        .Text => write_text(mut out, r, o.color),
+        .Json => write_json(mut out, r),
+        .Markdown => write_markdown(mut out, r),
+    }
+    // 입력에 깨진 UTF-8 이 있어도 출력은 늘 올바른 UTF-8 입니다.
+    if std.bytes.is_valid_utf8(out) {
+        std.sys.Stdio.write_out(out)?
+    } else {
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(out))?
+    }
+    for c in r.changes {
+        if c.severity >= o.fail_on { return 1 }
+    }
+    0
+}
+
+/// 천분의 일 단위 정수를 소수 셋째 자리까지, 폭 9 에 오른쪽으로 맞춥니다.
+priv fn show_thousandths(x: u64) -> str {
+    let frac = "${x % 1000}"
+    let text = "${x / 1000}.${"000"[0..3 - frac.len()]}$frac"
+    if text.len() >= 9 { text } else { "${"         "[0..9 - text.len()]}$text" }
+}
+
+priv fn report_speed(name: str, src: Source, rounds: u64, started: u64, last: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ns = std.num.max((std.perf.now_ns() - started) / rounds, 1)
+    let mib_x10 = src.len * 10_000_000_000 / 1_048_576 / ns
+    let pad = "                "[0..15 - name.len()]
+    std.sys.Stdio.write_out("  $name$pad${show_thousandths(ns / 1000)} ms  ${mib_x10 / 10}.${mib_x10 % 10} MiB/s  ($last)\n")?
+}
+
+priv fn run_stats(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, UsageError, SyntaxError } {
+    if o.files.len() != 1 { fail UsageError { message: "expected one input file" } }
+    let src = load(o.files[0])?
+    let n = o.iterations
+    std.sys.Stdio.write_out("${src.name}: ${src.len} bytes, SIMD on, $n iterations\n")?
+    let last: u64 = 0
+    let t = std.perf.now_ns()
+    for _i in 0..n {
+        let toks: Vec<u64> = Vec.with_capacity(src.len / 6 + 64)
+        lex_scalar(src, 0, src.len, mut toks)?
+        last = toks.len()
+    }
+    report_speed("lex (scalar)", src, n, t, last)?
+    t = std.perf.now_ns()
+    for _i in 0..n {
+        let toks: Vec<u64> = Vec.with_capacity(src.len / 6 + 64)
+        lex(src, 0, src.len, mut toks)?
+        last = toks.len()
+    }
+    report_speed("lex (simd)", src, n, t, last)?
+    t = std.perf.now_ns()
+    if o.query {
+        for _i in 0..n {
+            let it = Interner.new()
+            last = parse_whole<QueryDoc>(mut it, src)?.sels.len()
+        }
+        report_speed("parse query", src, n, t, last)?
+        return 0
+    }
+    for _i in 0..n {
+        let it = Interner.new()
+        last = parse_whole<SchemaDoc>(mut it, src)?.members.len()
+    }
+    report_speed("parse schema", src, n, t, last)?
+    t = std.perf.now_ns()
+    for _i in 0..n { last = diff_strict<SchemaDoc>(src, src)?.changes.len() }
+    report_speed("diff (self)", src, n, t, last)?
+    0
+}
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, UsageError, SyntaxError } {
+    if args.len() == 0 || (args.len() == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help")) {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("$VERSION\n")?
+        return 0
+    }
+    let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR") is .None
+    let o = parse_options(args[1..args.len()], color)?
+    if args[0] == "schema" { return run_diff<SchemaDoc>(o)? }
+    if args[0] == "query" { return run_diff<QueryDoc>(o)? }
+    if args[0] == "stats" { return run_stats(o)? }
+    fail UsageError { message: "unknown command '${args[0]}'" }
+}
+
+/// 인자를 받아 실행하고 종료 코드를 돌려줍니다. 0 정상, 1 막아야 할 변경, 2 사용법·입력 오류입니다.
+pub fn cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    try { run(args)? } catch {
+        SyntaxError { message } => {
+            std.sys.Stdio.eprintln(message)
+            2
+        }
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("graphdiff: $message")
+            std.sys.Stdio.eprintln("Run 'graphdiff --help' for usage.")
+            2
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("graphdiff: cannot read '$path': ${kind.message()}")
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } { cli(args) }
+}

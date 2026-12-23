@@ -1,0 +1,138 @@
+namespace graphdiff
+
+@derive(Copy)
+pub enum Format { Text, Json, Markdown }
+
+priv fn severity_word(s: u8) -> str {
+    if s == BREAKING { return "breaking" }
+    if s == DANGEROUS { return "dangerous" }
+    "safe"
+}
+
+/// JSON 문자열 하나를 따옴표까지 붙입니다.
+///
+/// F# 판(System.Text.Json 의 UnsafeRelaxedJsonEscaping)과 바이트까지 같도록, BMP 밖 글자는 서로게이트 쌍으로 적습니다.
+priv fn push_json_string(mut o: std.bytes.Bytes, s: [u8]) {
+    o.push_byte('"')
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c >= 0x20 && c != '"' && c != '\\' && c != 0x7F && c < 0xF0 {
+            i += 1
+            continue
+        }
+        o.push_bytes(s[run..i])
+        if c >= 0xF0 && i + 4 <= s.len() {
+            let cp = ((c.to_u32() & 7) << 18) | ((s[i + 1].to_u32() & 63) << 12) | ((s[i + 2].to_u32() & 63) << 6) | (s[i + 3].to_u32() & 63)
+            let v = std.num.max(cp, 0x10000) - 0x10000
+            push_unicode_escape(mut o, 0xD800 + (v >> 10))
+            push_unicode_escape(mut o, 0xDC00 + (v & 0x3FF))
+            i += 4
+        } else {
+            if c == '"' {
+                o.push_str("\\\"")
+            } else if c == '\\' {
+                o.push_str("\\\\")
+            } else if c == '\n' {
+                o.push_str("\\n")
+            } else if c == '\r' {
+                o.push_str("\\r")
+            } else if c == '\t' {
+                o.push_str("\\t")
+            } else if c == 8 {
+                o.push_str("\\b")
+            } else if c == 12 {
+                o.push_str("\\f")
+            } else {
+                push_unicode_escape(mut o, c.to_u32())
+            }
+            i += 1
+        }
+        run = i
+    }
+    o.push_bytes(s[run..s.len()])
+    o.push_byte('"')
+}
+
+priv fn push_unicode_escape(mut o: std.bytes.Bytes, unit: u32) {
+    o.push_str("\\u")
+    o.push_hex(unit.to_u64(), 4, .Upper)
+}
+
+pub fn write_json(mut o: std.bytes.Bytes, r: Report) {
+    o.push_str("{\n  \"summary\": {\n    \"breaking\": ${r.count(BREAKING)},\n    \"dangerous\": ${r.count(DANGEROUS)},\n    \"safe\": ${r.count(SAFE)}\n  },\n  \"changes\": [")
+    let first = true
+    for c in r.changes {
+        o.push_str(if first { "\n    {\n      \"severity\": \"" } else { ",\n    {\n      \"severity\": \"" })
+        first = false
+        o.push_str(severity_word(c.severity))
+        o.push_str("\",\n      \"kind\": \"")
+        // Show 는 `ChangeKind.FieldAdded` 꼴이라 앞의 타입 이름을 뗍니다.
+        let kind = "${c.kind}"
+        o.push_bytes(kind["ChangeKind.".len()..kind.len()])
+        o.push_str("\",\n      \"path\": ")
+        push_json_string(mut o, r.path_of(c))
+        o.push_str(",\n      \"message\": ")
+        push_json_string(mut o, r.message_of(c))
+        o.push_str("\n    }")
+    }
+    o.push_str(if first { "]\n}\n" } else { "\n  ]\n}\n" })
+}
+
+priv fn paint(mut o: std.bytes.Bytes, color: bool, code: str, s: str) {
+    if color { o.push_str(code) }
+    o.push_str(s)
+    if color { o.push_str("\u{1b}[0m") }
+}
+
+priv fn write_group(mut o: std.bytes.Bytes, r: Report, color: bool, severity: u8, title: str, mark: str, code: str) {
+    let n = r.count(severity)
+    if n == 0 { return }
+    paint(mut o, color, "\u{1b}[1m", "$title ($n)")
+    o.push_byte('\n')
+    for c in r.changes {
+        if c.severity != severity { continue }
+        o.push_str("  ")
+        paint(mut o, color, code, mark)
+        o.push_byte(' ')
+        o.push_bytes(r.message_of(c))
+        o.push_byte('\n')
+    }
+    o.push_byte('\n')
+}
+
+pub fn write_text(mut o: std.bytes.Bytes, r: Report, color: bool) {
+    if r.changes.len() == 0 {
+        o.push_str("No changes.\n")
+        return
+    }
+    write_group(mut o, r, color, BREAKING, "Breaking changes", "✖", "\u{1b}[31m")
+    write_group(mut o, r, color, DANGEROUS, "Dangerous changes", "⚠", "\u{1b}[33m")
+    write_group(mut o, r, color, SAFE, "Safe changes", "✔", "\u{1b}[32m")
+    paint(mut o, color, "\u{1b}[31m", "${r.count(BREAKING)}")
+    o.push_str(" breaking, ")
+    paint(mut o, color, "\u{1b}[33m", "${r.count(DANGEROUS)}")
+    o.push_str(" dangerous, ")
+    paint(mut o, color, "\u{1b}[32m", "${r.count(SAFE)}")
+    o.push_str(" safe\n")
+}
+
+pub fn write_markdown(mut o: std.bytes.Bytes, r: Report) {
+    if r.changes.len() == 0 {
+        o.push_str("No changes.\n")
+        return
+    }
+    o.push_str("**${r.count(BREAKING)} breaking**, ${r.count(DANGEROUS)} dangerous, ${r.count(SAFE)} safe\n\n")
+    o.push_str("| | Path | Change |\n|---|---|---|\n")
+    for c in r.changes {
+        o.push_str(if c.severity == BREAKING { "| ✖ | `" } else if c.severity == DANGEROUS { "| ⚠ | `" } else { "| ✔ | `" })
+        o.push_bytes(r.path_of(c))
+        o.push_str("` | ")
+        for b in r.message_of(c) {
+            if b == '|' { o.push_byte('\\') }
+            o.push_byte(b)
+        }
+        o.push_str(" |\n")
+    }
+}

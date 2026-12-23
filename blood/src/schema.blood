@@ -1,0 +1,543 @@
+namespace graphdiff
+
+// 타입 종류입니다.
+pub const K_SCALAR: u8 = 0
+pub const K_OBJECT: u8 = 1
+pub const K_INTERFACE: u8 = 2
+pub const K_UNION: u8 = 3
+pub const K_ENUM: u8 = 4
+pub const K_INPUT: u8 = 5
+
+/// 필드·입력 필드·enum 값·인자를 모두 이 모양 하나로 담습니다.
+/// 이름·기본값·디렉티브는 인터너 id 이고 없으면 NONE, 설명은 64비트 해시이고 없으면 0 입니다.
+@derive(Copy)
+pub struct Member {
+    /// type_ref 로 묶은 타입입니다. enum 값에는 의미가 없습니다.
+    ty: u64
+    desc: u64
+    name: u32
+    default: u32
+    /// `@deprecated` 를 뺀 디렉티브들을 정규화한 id 입니다.
+    dirs: u32
+    /// `@deprecated(reason:)` 의 값 id 입니다.
+    reason: u32
+    /// args 배열의 범위입니다. 필드만 씁니다.
+    args: Span32
+    deprecated: bool
+}
+
+/// 배열 안의 범위입니다.
+@derive(Copy)
+pub struct Span32 { start: u32 = 0, len: u32 = 0 }
+
+pub fn Span32.of(start: u64, end: u64) -> Span32 { Span32 { start: start.to_u32(), len: (end - start).to_u32() } }
+
+@inline(always)
+pub fn Span32.from(s: Span32) -> u64 { s.start.to_u64() }
+
+@inline(always)
+pub fn Span32.to(s: Span32) -> u64 { s.start.to_u64() + s.len.to_u64() }
+
+@derive(Copy)
+pub struct TypeDef {
+    desc: u64
+    /// 이름 토큰의 위치. 오류를 알릴 때만 씁니다.
+    offset: u64
+    name: u32
+    dirs: u32
+    /// members 배열의 범위. 이름 id 순으로 정렬돼 있습니다.
+    members: Span32
+    /// refs 배열의 범위. object·interface 는 구현한 인터페이스, union 은 멤버 타입입니다. id 순 정렬.
+    refs: Span32
+    kind: u8
+    /// `extend` 만 있고 정의가 없으면 거짓입니다.
+    defined: bool
+}
+
+@derive(Copy)
+pub struct DirectiveDef {
+    desc: u64
+    name: u32
+    /// 디렉티브 위치 19개를 비트 하나씩 담습니다.
+    locations: u32
+    args: Span32
+    repeatable: bool
+}
+
+/// 파싱한 SDL 문서입니다. 모든 정의가 연속 배열에 담겨 있습니다.
+pub struct SchemaDoc {
+    types: Vec<TypeDef>
+    members: Vec<Member>
+    args: Vec<Member>
+    refs: Vec<u32>
+    dirs: Vec<DirectiveDef>
+    /// query·mutation·subscription 루트 타입의 이름 id 입니다.
+    roots: [u32; 3]
+}
+
+/// `extend` 로 범위가 둘 이상이 된 타입의 나머지 범위입니다.
+@derive(Copy)
+priv struct Extra { ty: u32, span: Span32 }
+
+/// 토큰 배열 안의 정의 하나의 범위입니다.
+@derive(Copy)
+pub struct Range { from: u64, to: u64 }
+
+/// 토큰 중 어디를 파싱할지입니다.
+pub enum Scope {
+    Whole
+    /// 이 범위의 정의만 파싱합니다. roots 는 건너뛴 정의까지 포함해 Query·Mutation·Subscription 타입이 있는지입니다.
+    Only { ranges: Vec<Range>, roots: [bool; 3] }
+}
+
+pub fn Scope.tokens(s: Scope, all: u64) -> u64 {
+    match s {
+        .Whole => all,
+        .Only { ranges, .. } => {
+            let n: u64 = 0
+            for r in ranges { n += r.to - r.from }
+            n
+        }
+    }
+}
+
+priv struct SchemaParser {
+    c: Cursor
+    w: Canon
+    doc: SchemaDoc
+    /// 이름 id → 타입 번호 + 1, 디렉티브 번호 + 1. 0 이면 없습니다.
+    type_at: Vec<u32>
+    dir_at: Vec<u32>
+    extra_members: Vec<Extra>
+    extra_refs: Vec<Extra>
+    has_schema: bool
+}
+
+pub fn kind_word(k: u8) -> str {
+    if k == K_SCALAR { return "scalar" }
+    if k == K_OBJECT { return "type" }
+    if k == K_INTERFACE { return "interface" }
+    if k == K_UNION { return "union" }
+    if k == K_ENUM { return "enum" }
+    "input"
+}
+
+/// 이름 id 로 바로 찾는 표를 id 가 들어갈 만큼 늘립니다.
+@inline
+pub fn reach(mut table: Vec<u32>, id: u32) {
+    if id.to_u64() >= table.len() { grow_table(mut table, id.to_u64() * 2 + 64) }
+}
+
+@inline(never)
+priv fn grow_table(mut table: Vec<u32>, want: u64) {
+    table.reserve(want - table.len())
+    while table.len() < want { table.push(0) }
+}
+
+/// 이름 id 순으로 정렬합니다. 이미 정렬된 경우가 많아 먼저 확인하고, 짧으면 삽입 정렬을 합니다.
+pub fn sort_members(mut v: Vec<Member>, s: Span32) {
+    let from = s.from()
+    let xs = v.slice_mut(from, s.to())
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n && xs[i - 1].name <= xs[i].name { i += 1 }
+    if i >= n { return }
+    if n > 32 {
+        xs.sort_unstable_by { a, b => a.name.cmp(b.name) }
+        return
+    }
+    while i < n {
+        let x = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1].name > x.name {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = x
+        i += 1
+    }
+}
+
+priv fn SchemaParser.type_for(mut p: SchemaParser, mut it: Interner, kind: u8, ext: bool) -> u64 fails { SyntaxError } {
+    let offset = p.c.offset()
+    let name = p.c.name(mut it)?
+    reach(mut p.type_at, name)
+    let found = p.type_at[name.to_u64()]
+    if found == 0 {
+        p.doc.types.push(TypeDef {
+            desc: 0, offset, name, dirs: NONE, members: Span32 {}, refs: Span32 {}, kind, defined: !ext,
+        })
+        p.type_at[name.to_u64()] = p.doc.types.len().to_u32()
+        return p.doc.types.len() - 1
+    }
+    let at = found.to_u64() - 1
+    let t = p.doc.types[at]
+    if t.kind != kind {
+        let word = std.text.from_utf8_lossy(it.text(name))
+        fail p.c.src.error("'$word' is already defined as ${kind_word(t.kind)}", offset)
+    }
+    if !ext {
+        if t.defined {
+            let word = std.text.from_utf8_lossy(it.text(name))
+            fail p.c.src.error("Duplicate type definition '$word'", offset)
+        }
+        p.doc.types[at].defined = true
+    }
+    at
+}
+
+priv fn SchemaParser.input_value(mut p: SchemaParser, mut it: Interner) -> Member fails { SyntaxError } {
+    let desc = p.c.description(mut p.w)
+    let name = p.c.name(mut it)?
+    p.c.expect(T_COLON)?
+    let ty = p.c.type_of(mut it)?
+    let default = if p.c.skip(T_EQUALS) { p.c.value(mut p.w, mut it)? } else { NONE }
+    let d = p.c.directives(mut p.w, mut it, true)?
+    Member { ty, desc, name, default, dirs: d.id, reason: d.reason, args: Span32 {}, deprecated: d.deprecated }
+}
+
+priv fn SchemaParser.arguments_def(mut p: SchemaParser, mut it: Interner) -> Span32 fails { SyntaxError } {
+    let start = p.doc.args.len()
+    if !p.c.skip(T_PAREN_L) { return Span32.of(start, start) }
+    while p.c.kind() != T_PAREN_R {
+        if p.c.kind() == T_EOF { fail p.c.error("Unterminated argument list") }
+        let m = p.input_value(mut it)?
+        p.doc.args.push(m)
+    }
+    p.c.advance()
+    // 인자 순서는 의미가 없으므로 이름 id 순으로 정렬해 diff 에서 merge-join 합니다.
+    let span = Span32.of(start, p.doc.args.len())
+    sort_members(mut p.doc.args, span)
+    span
+}
+
+priv fn SchemaParser.field(mut p: SchemaParser, mut it: Interner) -> Member fails { SyntaxError } {
+    let desc = p.c.description(mut p.w)
+    let name = p.c.name(mut it)?
+    let args = p.arguments_def(mut it)?
+    p.c.expect(T_COLON)?
+    let ty = p.c.type_of(mut it)?
+    let d = p.c.directives(mut p.w, mut it, true)?
+    Member { ty, desc, name, default: NONE, dirs: d.id, reason: d.reason, args, deprecated: d.deprecated }
+}
+
+priv fn SchemaParser.enum_value(mut p: SchemaParser, mut it: Interner) -> Member fails { SyntaxError } {
+    let desc = p.c.description(mut p.w)
+    let name = p.c.name(mut it)?
+    let d = p.c.directives(mut p.w, mut it, true)?
+    Member { ty: 0, desc, name, default: NONE, dirs: d.id, reason: d.reason, args: Span32 {}, deprecated: d.deprecated }
+}
+
+priv fn SchemaParser.block(mut p: SchemaParser, mut it: Interner, at: u64, kind: u8) fails { SyntaxError } {
+    if !p.c.skip(T_BRACE_L) { return }
+    let start = p.doc.members.len()
+    while p.c.kind() != T_BRACE_R {
+        if p.c.kind() == T_EOF { fail p.c.error("Unterminated definition body") }
+        let m = if kind == K_ENUM {
+            p.enum_value(mut it)?
+        } else if kind == K_INPUT {
+            p.input_value(mut it)?
+        } else {
+            p.field(mut it)?
+        }
+        p.doc.members.push(m)
+    }
+    p.c.advance()
+    let span = Span32.of(start, p.doc.members.len())
+    if span.len == 0 { return }
+    if p.doc.types[at].members.len == 0 {
+        p.doc.types[at].members = span
+    } else {
+        p.extra_members.push(Extra { ty: at.to_u32(), span })
+    }
+}
+
+/// sep 로 나뉜 이름 목록(맨 앞 sep 은 있어도 됨)을 타입의 참조로 붙입니다.
+priv fn SchemaParser.names(mut p: SchemaParser, mut it: Interner, at: u64, sep: u64) fails { SyntaxError } {
+    let start = p.doc.refs.len()
+    let _ = p.c.skip(sep)
+    loop {
+        let id = p.c.name(mut it)?
+        p.doc.refs.push(id)
+        if !p.c.skip(sep) { break }
+    }
+    let span = Span32.of(start, p.doc.refs.len())
+    if p.doc.types[at].refs.len == 0 {
+        p.doc.types[at].refs = span
+    } else {
+        p.extra_refs.push(Extra { ty: at.to_u32(), span })
+    }
+}
+
+priv fn SchemaParser.type_directives(mut p: SchemaParser, mut it: Interner, at: u64) fails { SyntaxError } {
+    let d = p.c.directives(mut p.w, mut it, false)?
+    if d.id == NONE { return }
+    let old = p.doc.types[at].dirs
+    if old == NONE {
+        p.doc.types[at].dirs = d.id
+        return
+    }
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(it.text(old))
+    joined.push_bytes(it.text(d.id))
+    p.doc.types[at].dirs = it.intern(joined.view_of(), 0, joined.len())
+}
+
+/// 정의 시작 토큰이 스키마 문서에 올 수 없는 것일 때의 오류입니다.
+@cold
+pub fn not_a_schema_definition(c: Cursor, kw: u32) -> SyntaxError {
+    if kw <= KW_FRAGMENT { return c.error("Executable definitions are not allowed in a schema document") }
+    c.error("Unexpected ${c.describe()}")
+}
+
+priv fn SchemaParser.schema_def(mut p: SchemaParser, mut it: Interner, ext: bool) fails { SyntaxError } {
+    p.has_schema = true
+    let _ = p.c.directives(mut p.w, mut it, false)?
+    if ext && p.c.kind() != T_BRACE_L { return }
+    p.c.expect(T_BRACE_L)?
+    while p.c.kind() != T_BRACE_R {
+        let slot = p.c.keyword()
+        if slot > KW_SUBSCRIPTION { fail p.c.expected("operation type") }
+        p.c.advance()
+        p.c.expect(T_COLON)?
+        p.doc.roots[slot.to_u64()] = p.c.name(mut it)?
+    }
+    p.c.advance()
+}
+
+priv fn SchemaParser.directive_def(mut p: SchemaParser, mut it: Interner, desc: u64) fails { SyntaxError } {
+    p.c.expect(T_AT)?
+    let offset = p.c.offset()
+    let name = p.c.name(mut it)?
+    reach(mut p.dir_at, name)
+    if p.dir_at[name.to_u64()] != 0 {
+        let word = std.text.from_utf8_lossy(it.text(name))
+        fail p.c.src.error("Duplicate directive definition '@$word'", offset)
+    }
+    p.dir_at[name.to_u64()] = 1
+    let args = p.arguments_def(mut it)?
+    let repeatable = p.c.is_word("repeatable")
+    if repeatable { p.c.advance() }
+    p.c.expect_word("on")?
+    let _ = p.c.skip(T_PIPE)
+    let locations: u32 = 0
+    loop {
+        let bit = p.c.location()?
+        locations |= 1u32 << bit
+        if !p.c.skip(T_PIPE) { break }
+    }
+    p.doc.dirs.push(DirectiveDef { desc, name, locations, args, repeatable })
+}
+
+/// 디렉티브 위치 이름을 읽어 그 번호(0..18)를 돌려줍니다.
+pub fn Cursor.location(mut c: Cursor) -> u32 fails { SyntaxError } {
+    let t = c.tok()
+    c.skip_name()?
+    let word = c.b[tok_start(t)..tok_end(t)]
+    let bit = location_bit(word)
+    if bit == NONE {
+        let shown = std.text.from_utf8_lossy(word)
+        fail c.src.error("Unknown directive location '$shown'", tok_start(t))
+    }
+    bit
+}
+
+priv fn SchemaParser.definition(mut p: SchemaParser, mut it: Interner) fails { SyntaxError } {
+    let desc = p.c.description(mut p.w)
+    if p.c.kind() != T_NAME { fail p.c.expected("definition") }
+    let kw = p.c.keyword()
+    let ext = kw == KW_EXTEND
+    if ext {
+        if desc != 0 { fail p.c.error("Extensions cannot have a description") }
+        p.c.advance()
+        kw = p.c.keyword()
+    }
+    if kw == KW_SCHEMA {
+        p.c.advance()
+        p.schema_def(mut it, ext)?
+        return
+    }
+    if kw == KW_DIRECTIVE && !ext {
+        p.c.advance()
+        p.directive_def(mut it, desc)?
+        return
+    }
+    let kind = kind_of_keyword(kw)
+    if kind == 255 { fail not_a_schema_definition(p.c, kw) }
+    p.c.advance()
+    let at = p.type_for(mut it, kind, ext)?
+    if desc != 0 { p.doc.types[at].desc = desc }
+    if (kind == K_OBJECT || kind == K_INTERFACE) && p.c.is_word("implements") {
+        p.c.advance()
+        p.names(mut it, at, T_AMP)?
+    }
+    p.type_directives(mut it, at)?
+    if kind == K_UNION {
+        if p.c.skip(T_EQUALS) { p.names(mut it, at, T_PIPE)? }
+    } else if kind != K_SCALAR {
+        p.block(mut it, at, kind)?
+    }
+}
+
+/// 타입 정의 키워드의 타입 종류입니다. 타입 정의가 아니면 255 입니다.
+pub fn kind_of_keyword(kw: u32) -> u8 {
+    if kw == KW_TYPE { return K_OBJECT }
+    if kw == KW_ENUM { return K_ENUM }
+    if kw == KW_INPUT { return K_INPUT }
+    if kw == KW_INTERFACE { return K_INTERFACE }
+    if kw == KW_UNION { return K_UNION }
+    if kw == KW_SCALAR { return K_SCALAR }
+    255
+}
+
+/// extend 로 범위가 여럿인 타입의 범위를 배열 끝에 한데 모읍니다(대부분의 타입은 그대로).
+priv fn SchemaParser.gather(mut p: SchemaParser) {
+    // 같은 타입의 조각이 문서 순서로 이어지도록, 조각마다 지금까지 모은 범위를 끝으로 다시 옮깁니다.
+    // 이미 배열 끝에 있는 범위는 옮기지 않으므로 한 타입의 조각이 이어져 있으면 복사는 한 번입니다.
+    p.extra_members.sort_by { a, b => a.ty.cmp(b.ty) }
+    for x in 0..p.extra_members.len() {
+        let e = p.extra_members[x]
+        let s = p.doc.types[e.ty.to_u64()].members
+        if s.to() != p.doc.members.len() || s.from() < e.span.to() {
+            let at = p.doc.members.len()
+            for k in s.from()..s.to() {
+                let m = p.doc.members[k]
+                p.doc.members.push(m)
+            }
+            s = Span32.of(at, p.doc.members.len())
+        }
+        for k in e.span.from()..e.span.to() {
+            let m = p.doc.members[k]
+            p.doc.members.push(m)
+        }
+        p.doc.types[e.ty.to_u64()].members = Span32.of(s.from(), p.doc.members.len())
+    }
+    p.extra_refs.sort_by { a, b => a.ty.cmp(b.ty) }
+    for x in 0..p.extra_refs.len() {
+        let e = p.extra_refs[x]
+        let s = p.doc.types[e.ty.to_u64()].refs
+        if s.to() != p.doc.refs.len() || s.from() < e.span.to() {
+            let at = p.doc.refs.len()
+            for k in s.from()..s.to() {
+                let r = p.doc.refs[k]
+                p.doc.refs.push(r)
+            }
+            s = Span32.of(at, p.doc.refs.len())
+        }
+        for k in e.span.from()..e.span.to() {
+            let r = p.doc.refs[k]
+            p.doc.refs.push(r)
+        }
+        p.doc.types[e.ty.to_u64()].refs = Span32.of(s.from(), p.doc.refs.len())
+    }
+}
+
+/// 토큰을 문서로 파싱합니다. it 은 diff 할 두 문서가 함께 씁니다.
+pub fn parse_schema(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> SchemaDoc fails { SyntaxError } {
+    let work = scope.tokens(toks.len())
+    // 멤버·인자는 전역 배열 하나에 이어 붙입니다. 토큰 수로 크기를 어림해 키우며 복사하는 일을 줄입니다.
+    let p = SchemaParser {
+        c: Cursor.new(src, toks),
+        w: Canon.new(),
+        doc: SchemaDoc {
+            types: [],
+            members: Vec.with_capacity(work / 8 + 16),
+            args: Vec.with_capacity(work / 32 + 16),
+            refs: [],
+            dirs: [],
+            roots: [NONE, NONE, NONE],
+        },
+        type_at: [],
+        dir_at: [],
+        extra_members: [],
+        extra_refs: [],
+        has_schema: false,
+    }
+    match scope {
+        .Whole => {
+            while p.c.kind() != T_EOF { p.definition(mut it)? }
+        }
+        .Only { ranges, .. } => {
+            for r in ranges {
+                p.c.i = r.from
+                p.definition(mut it)?
+                if p.c.i != r.to { fail p.c.error("Definition boundary mismatch between skim and parse") }
+            }
+        }
+    }
+    p.gather()
+    // 범위마다 이름 id 순으로 제자리 정렬합니다. diff 가 merge-join 할 수 있게.
+    for i in 0..p.doc.types.len() {
+        let t = p.doc.types[i]
+        sort_members(mut p.doc.members, t.members)
+        for k in t.members.from() + 1..t.members.to() {
+            if p.doc.members[k].name == p.doc.members[k - 1].name {
+                let owner = std.text.from_utf8_lossy(it.text(t.name))
+                let member = std.text.from_utf8_lossy(it.text(p.doc.members[k].name))
+                fail src.error("Duplicate member '$owner.$member'", t.offset)
+            }
+        }
+        if t.refs.len > 1 {
+            // 참조는 정렬 뒤 중복을 빼고 앞으로 당깁니다.
+            let xs = p.doc.refs.slice_mut(t.refs.from(), t.refs.to())
+            xs.sort_unstable()
+            let w: u64 = 1
+            for k in 1..xs.len() {
+                if xs[k] != xs[w - 1] {
+                    xs[w] = xs[k]
+                    w += 1
+                }
+            }
+            p.doc.types[i].refs.len = w.to_u32()
+        }
+    }
+    if !p.has_schema {
+        let present = match scope {
+            .Only { roots, .. } => roots,
+            .Whole => [
+                has_type(p.type_at, KW_QUERY_TYPE),
+                has_type(p.type_at, KW_MUTATION_TYPE),
+                has_type(p.type_at, KW_SUBSCRIPTION_TYPE),
+            ],
+        }
+        if present[0] { p.doc.roots[0] = KW_QUERY_TYPE }
+        if present[1] { p.doc.roots[1] = KW_MUTATION_TYPE }
+        if present[2] { p.doc.roots[2] = KW_SUBSCRIPTION_TYPE }
+    }
+    let SchemaParser { doc, .. } = move p
+    doc
+}
+
+priv fn has_type(table: [u32], id: u32) -> bool { id.to_u64() < table.len() && table[id.to_u64()] != 0 }
+
+priv fn remap_members(mut v: Vec<Member>, map: [u32]) {
+    for m in mut v {
+        m.name = remap_id(map, m.name)
+        m.ty = remap_type(map, m.ty)
+        m.default = remap_id(map, m.default)
+        m.dirs = remap_id(map, m.dirs)
+        m.reason = remap_id(map, m.reason)
+    }
+}
+
+/// 다른 인터너로 파싱한 문서의 id 를 map(Interner.import)으로 옮깁니다.
+/// diff 는 범위마다 이름 id 순 정렬을 전제로 하므로, id 가 바뀐 만큼 다시 정렬합니다.
+pub fn SchemaDoc.remap(mut d: SchemaDoc, map: [u32]) {
+    remap_members(mut d.members, map)
+    remap_members(mut d.args, map)
+    for r in mut d.refs { r = remap_id(map, r) }
+    for i in 0..d.types.len() {
+        let t = d.types[i]
+        d.types[i].name = remap_id(map, t.name)
+        d.types[i].dirs = remap_id(map, t.dirs)
+        sort_members(mut d.members, t.members)
+        let xs = d.refs.slice_mut(t.refs.from(), t.refs.to())
+        xs.sort_unstable()
+    }
+    for i in 0..d.members.len() { sort_members(mut d.args, d.members[i].args) }
+    for i in 0..d.dirs.len() {
+        d.dirs[i].name = remap_id(map, d.dirs[i].name)
+        sort_members(mut d.args, d.dirs[i].args)
+    }
+    for i in 0u64..3 { d.roots[i] = remap_id(map, d.roots[i]) }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "graphdiff_bench"
+    version: "0.1.0"
+    entry: "graphdiff_bench.main"
+    deps: [Dep { name: "graphdiff", source: .Path { path: ".." } }]
+}

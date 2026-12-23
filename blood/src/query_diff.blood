@@ -1,0 +1,375 @@
+namespace graphdiff
+
+// 두 실행 문서(query·mutation·subscription·fragment)를 비교합니다.
+//
+// 심각도는 그 연산의 응답을 쓰는 쪽·변수를 넘기는 쪽 기준입니다.
+//   - 응답에서 필드가 빠지거나 같은 키가 다른 필드를 가리키면 Breaking
+//   - 인자·디렉티브가 바뀌어 같은 키의 값이 달라질 수 있으면 Dangerous
+//   - 필드가 늘기만 하면 Safe
+
+const ORDINAL_BITS: u64 = 30
+const ORDINAL_MASK: u64 = 0x3FFF_FFFF
+
+@derive(Copy)
+priv struct QueryPair {
+    old: view QueryDoc
+    new: view QueryDoc
+    it: view Interner
+}
+
+/// 선택 집합마다 배열을 새로 만들지 않도록 키·번호를 쌓았다가 내리는 공용 스택입니다.
+/// 재귀가 깊이 우선이라 부모 구간은 자식이 위에 쌓는 동안 그대로 남아 있습니다.
+priv struct KeyStack { keys: Vec<u64>, at: Vec<u32> }
+
+/// 선택 집합 하나를 (종류:2 | 키 id:32 | 순번:30) 으로 묶어 쌓고 그 구간을 정렬합니다. 쌓은 수를 돌려줍니다.
+/// 같은 키가 여러 번 나오면 순번이 나온 순서를 지켜 줍니다.
+priv fn KeyStack.collect(mut st: KeyStack, sels: [Selection], first: u32) -> u64 {
+    let start = st.keys.len()
+    let i = first
+    let k: u64 = 0
+    while i != NONE {
+        let s = sels[i.to_u64()]
+        let id = if s.kind == S_FIELD { s.response_key() } else { s.name }
+        st.keys.push((s.kind.to_u64() << 62) | (id.to_u64() << ORDINAL_BITS) | k)
+        st.at.push(i)
+        k += 1
+        i = s.next
+    }
+    let xs = st.keys.slice_mut(start, start + k)
+    if k > 24 {
+        xs.sort_unstable()
+        return k
+    }
+    let n: u64 = 1
+    while n < k {
+        let x = xs[n]
+        let j = n
+        while j > 0 && xs[j - 1] > x {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = x
+        n += 1
+    }
+    k
+}
+
+priv fn enter_selection(mut r: Report, it: Interner, s: Selection) -> u64 {
+    if s.kind == S_FIELD { return r.enter("", it.text(s.response_key())) }
+    if s.kind == S_SPREAD { return r.enter("...", it.text(s.name)) }
+    if s.name == NONE { return r.enter("...", "") }
+    r.enter("... on ", it.text(s.name))
+}
+
+priv fn say_label(mut r: Report, it: Interner, s: Selection) {
+    if s.kind == S_FIELD {
+        r.say("field '")
+        if s.alias != NONE {
+            r.raw(it.text(s.alias))
+            r.say(": ")
+        }
+    } else if s.kind == S_SPREAD {
+        r.say("fragment spread '...")
+    } else if s.name != NONE {
+        r.say("inline fragment '... on ")
+    } else {
+        r.say("inline fragment")
+        return
+    }
+    r.raw(it.text(s.name))
+    r.say("'")
+}
+
+priv fn show_id(mut r: Report, it: Interner, id: u32, none: str) {
+    if id == NONE { r.say(none) } else { r.raw(it.text(id)) }
+}
+
+priv fn diff_selection(mut r: Report, it: Interner, a: Selection, b: Selection) {
+    if a.kind == S_FIELD {
+        if a.name != b.name {
+            r.open(.SelectionFieldChanged, BREAKING)
+            r.say("Response key '")
+            r.raw(it.text(a.response_key()))
+            r.say("' now selects field '")
+            r.raw(it.text(b.name))
+            r.say("' instead of '")
+            r.raw(it.text(a.name))
+            r.say("'")
+        }
+        if a.args != b.args {
+            r.open(.SelectionArgumentsChanged, DANGEROUS)
+            r.say("Arguments of ")
+            say_label(mut r, it, a)
+            r.say(" changed from ")
+            show_id(mut r, it, a.args, "()")
+            r.say(" to ")
+            show_id(mut r, it, b.args, "()")
+        }
+    }
+    if a.dirs != b.dirs {
+        r.open(.DirectiveUsageChanged, DANGEROUS)
+        r.say("Directives on ")
+        say_label(mut r, it, a)
+        r.say(" changed")
+    }
+}
+
+priv fn diff_selection_set(mut r: Report, mut st: KeyStack, p: QueryPair, a: u32, b: u32) {
+    let xs = p.old.sels.view_of()
+    let ys = p.new.sels.view_of()
+    let oa = st.keys.len()
+    let na = st.collect(xs, a)
+    let ob = oa + na
+    let nb = st.collect(ys, b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < na || j < nb {
+        let ka = if i < na { st.keys[oa + i] } else { 0 }
+        let kb = if j < nb { st.keys[ob + j] } else { 0 }
+        let ca = ka >> ORDINAL_BITS
+        let cb = kb >> ORDINAL_BITS
+        if j >= nb || (i < na && ca < cb) {
+            let s = xs[st.at[oa + (ka & ORDINAL_MASK)].to_u64()]
+            let mark = enter_selection(mut r, p.it, s)
+            r.open(.SelectionRemoved, BREAKING)
+            r.say("Removed ")
+            say_label(mut r, p.it, s)
+            r.leave(mark)
+            i += 1
+        } else if i >= na || ca > cb {
+            let s = ys[st.at[ob + (kb & ORDINAL_MASK)].to_u64()]
+            let mark = enter_selection(mut r, p.it, s)
+            r.open(.SelectionAdded, SAFE)
+            r.say("Added ")
+            say_label(mut r, p.it, s)
+            r.leave(mark)
+            j += 1
+        } else {
+            let sa = xs[st.at[oa + (ka & ORDINAL_MASK)].to_u64()]
+            let sb = ys[st.at[ob + (kb & ORDINAL_MASK)].to_u64()]
+            let deeper = sa.child != NONE || sb.child != NONE
+            if deeper || sa.name != sb.name || sa.args != sb.args || sa.dirs != sb.dirs {
+                let mark = enter_selection(mut r, p.it, sa)
+                diff_selection(mut r, p.it, sa, sb)
+                if deeper { diff_selection_set(mut r, mut st, p, sa.child, sb.child) }
+                r.leave(mark)
+            }
+            i += 1
+            j += 1
+        }
+    }
+    st.keys.truncate(oa)
+    st.at.truncate(oa)
+}
+
+/// 이름이 id 인 변수. 같은 이름이 여러 번 나오면 마지막 것이 이깁니다.
+priv fn find_variable(vars: [VariableDef], s: Span32, id: u32) -> u64 {
+    let i = s.to()
+    while i > s.from() {
+        i -= 1
+        if vars[i].name == id { return i }
+    }
+    NONE.to_u64()
+}
+
+priv fn diff_variables(mut r: Report, p: QueryPair, a: Span32, b: Span32) {
+    let it = p.it
+    for j in b.from()..b.to() {
+        let vb = p.new.vars[j]
+        let name = it.text(vb.name)
+        let mark = r.enter("$$", name)
+        let i = find_variable(p.old.vars, a, vb.name)
+        if i == NONE.to_u64() {
+            let required = type_required(vb.ty) && vb.default == NONE
+            r.open(.VariableAdded, if required { BREAKING } else { SAFE })
+            r.say(if required { "Required variable '$$" } else { "Optional variable '$$" })
+            r.raw(name)
+            r.say(": ")
+            r.ty(it, vb.ty)
+            r.say("' was added")
+        } else {
+            let va = p.old.vars[i]
+            if va.ty != vb.ty {
+                r.open(.VariableTypeChanged, if safe_input(va.ty, vb.ty) { SAFE } else { BREAKING })
+                r.say("Variable '$$")
+                r.raw(name)
+                r.say("' changed type from '")
+                r.ty(it, va.ty)
+                r.say("' to '")
+                r.ty(it, vb.ty)
+                r.say("'")
+            }
+            if va.default != vb.default {
+                r.open(.DefaultValueChanged, DANGEROUS)
+                r.say("Default of '$$")
+                r.raw(name)
+                r.say("' changed from ")
+                show_id(mut r, it, va.default, "(none)")
+                r.say(" to ")
+                show_id(mut r, it, vb.default, "(none)")
+            }
+            if va.dirs != vb.dirs {
+                r.open(.DirectiveUsageChanged, DANGEROUS)
+                r.say("Directives on '$$")
+                r.raw(name)
+                r.say("' changed")
+            }
+        }
+        r.leave(mark)
+    }
+    for i in a.from()..a.to() {
+        let id = p.old.vars[i].name
+        // 같은 이름이 또 나오면 마지막 것에서 한 번만 알립니다.
+        if find_variable(p.old.vars, a, id) != i { continue }
+        if find_variable(p.new.vars, b, id) != NONE.to_u64() { continue }
+        let mark = r.enter("$$", it.text(id))
+        r.open(.VariableRemoved, DANGEROUS)
+        r.say("Variable '$$")
+        r.raw(it.text(id))
+        r.say("' was removed; callers that still send it may be rejected by strict servers")
+        r.leave(mark)
+    }
+}
+
+priv fn operation_word(k: u32) -> str {
+    if k == KW_QUERY { return "query" }
+    if k == KW_MUTATION { return "mutation" }
+    "subscription"
+}
+
+/// 연산 찾기 표입니다. 이름 있는 연산은 이름 id 로, 익명 연산은 문서 안 순서로 짝짓습니다.
+priv struct OperationIndex { named: Vec<u32>, anon: Vec<u32> }
+
+priv fn OperationIndex.of(doc: QueryDoc, ids: u64) -> OperationIndex {
+    let x = OperationIndex { named: Vec.filled(ids, 0), anon: [] }
+    for i in 0..doc.ops.len() {
+        let name = doc.ops[i].name
+        if name == NONE { x.anon.push((i + 1).to_u32()) } else { x.named[name.to_u64()] = (i + 1).to_u32() }
+    }
+    x
+}
+
+/// 짝이 되는 연산 번호 + 1. 없으면 0 입니다. nth 는 익명 연산의 순번(0부터)입니다.
+priv fn OperationIndex.find(x: OperationIndex, name: u32, nth: u64) -> u64 {
+    if name != NONE { return x.named[name.to_u64()].to_u64() }
+    if nth < x.anon.len() { x.anon[nth].to_u64() } else { 0 }
+}
+
+priv fn enter_operation(mut r: Report, it: Interner, o: OperationDef, nth: u64) {
+    if o.name != NONE {
+        r.at("", it.text(o.name))
+        return
+    }
+    let word = operation_word(o.kind)
+    r.at(if nth == 0 { "(anonymous $word)" } else { "(anonymous $word #${nth + 1})" }, "")
+}
+
+pub fn diff_query_docs(old: QueryDoc, new: QueryDoc, it: Interner) -> Report {
+    let r = Report.new()
+    let st = KeyStack { keys: Vec.with_capacity(1024), at: Vec.with_capacity(1024) }
+    let p = QueryPair { old, new, it }
+    let ids = it.count()
+    let old_ops = OperationIndex.of(old, ids)
+    let new_ops = OperationIndex.of(new, ids)
+    let nth: u64 = 0
+    for a in old.ops {
+        enter_operation(mut r, it, a, nth)
+        let at = new_ops.find(a.name, nth)
+        if a.name == NONE { nth += 1 }
+        if at == 0 {
+            r.open(.OperationRemoved, BREAKING)
+            r.say("Operation '")
+            r.here()
+            r.say("' was removed")
+            continue
+        }
+        let b = new.ops[at - 1]
+        if a.kind != b.kind {
+            r.open(.OperationKindChanged, BREAKING)
+            r.say("Operation '")
+            r.here()
+            r.say("' changed from ")
+            r.say(operation_word(a.kind))
+            r.say(" to ")
+            r.say(operation_word(b.kind))
+        }
+        if a.dirs != b.dirs {
+            r.open(.DirectiveUsageChanged, DANGEROUS)
+            r.say("Directives on operation '")
+            r.here()
+            r.say("' changed")
+        }
+        diff_variables(mut r, p, a.vars, b.vars)
+        diff_selection_set(mut r, mut st, p, a.first, b.first)
+    }
+    nth = 0
+    for b in new.ops {
+        let at = old_ops.find(b.name, nth)
+        if at == 0 {
+            enter_operation(mut r, it, b, nth)
+            r.open(.OperationAdded, SAFE)
+            r.say("Operation '")
+            r.here()
+            r.say("' (")
+            r.say(operation_word(b.kind))
+            r.say(") was added")
+        }
+        if b.name == NONE { nth += 1 }
+    }
+    diff_fragments(mut r, mut st, p)
+    r.finish()
+    r
+}
+
+priv fn index_fragments(doc: QueryDoc, ids: u64) -> Vec<u32> {
+    let at: Vec<u32> = Vec.filled(ids, 0)
+    for i in 0..doc.frags.len() { at[doc.frags[i].name.to_u64()] = (i + 1).to_u32() }
+    at
+}
+
+priv fn diff_fragments(mut r: Report, mut st: KeyStack, p: QueryPair) {
+    let it = p.it
+    let old_at = index_fragments(p.old, it.count())
+    let new_at = index_fragments(p.new, it.count())
+    for a in p.old.frags {
+        let name = it.text(a.name)
+        r.at("fragment ", name)
+        let at = new_at[a.name.to_u64()].to_u64()
+        if at == 0 {
+            r.open(.FragmentRemoved, BREAKING)
+            r.say("Fragment '")
+            r.raw(name)
+            r.say("' was removed")
+            continue
+        }
+        let b = p.new.frags[at - 1]
+        if a.on != b.on {
+            r.open(.FragmentTypeConditionChanged, BREAKING)
+            r.say("Fragment '")
+            r.raw(name)
+            r.say("' changed type condition from '")
+            r.raw(it.text(a.on))
+            r.say("' to '")
+            r.raw(it.text(b.on))
+            r.say("'")
+        }
+        if a.dirs != b.dirs {
+            r.open(.DirectiveUsageChanged, DANGEROUS)
+            r.say("Directives on fragment '")
+            r.raw(name)
+            r.say("' changed")
+        }
+        diff_selection_set(mut r, mut st, p, a.first, b.first)
+    }
+    for b in p.new.frags {
+        if old_at[b.name.to_u64()] != 0 { continue }
+        let name = it.text(b.name)
+        r.at("fragment ", name)
+        r.open(.FragmentAdded, SAFE)
+        r.say("Fragment '")
+        r.raw(name)
+        r.say("' on '")
+        r.raw(it.text(b.on))
+        r.say("' was added")
+    }
+}

@@ -1,0 +1,120 @@
+namespace graphdiff
+
+priv fn bytes_source(data: [u8], name: str) -> Source {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    Source.from_buffer(move b, name)
+}
+
+/// 까닭을 보이며 테스트를 떨어뜨립니다.
+priv fn flunk(why: str) { assert why == "" }
+
+/// `종류:글자` 를 공백으로 이은 토큰 목록, 또는 오류 메시지입니다.
+priv fn tokens(text: str, simd: bool) -> str {
+    let src = bytes_source(text, "t")
+    let toks: Vec<u64> = []
+    try {
+        if simd { lex(src, 0, src.len, mut toks)? } else { lex_scalar(src, 0, src.len, mut toks)? }
+    } catch {
+        SyntaxError { message } => return message
+    }
+    let out = std.bytes.Bytes.new()
+    for t in toks {
+        out.push_u64(tok_kind(t))
+        out.push_byte(':')
+        out.push_bytes(src.bytes.view_range(tok_start(t), tok_end(t)))
+        out.push_byte(' ')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// SIMD 와 스칼라가 같은 토큰(또는 같은 위치의 같은 오류)을 내는지 보고 그 결과를 돌려줍니다.
+priv fn both(text: str) -> str {
+    let a = tokens(text, true)
+    let b = tokens(text, false)
+    if !(a == b) { flunk("SIMD and scalar disagree on: $text") }
+    a
+}
+
+test "punctuators and names" {
+    let t = both("query Q($$id: ID!) { a: user(id: $$id) @include(if: true) { ...F ... on User { x } } }")
+    assert t.starts_with("15:query 15:Q 4:( 2:$$ 15:id 7:: 15:ID 1:! 5:) 12:{ ")
+    assert t.ends_with("6:... 15:on 15:User 12:{ 15:x 14:} 14:} 14:} 0: ")
+}
+
+test "commas and comments are whitespace" {
+    assert both("a,b # c d e\n,,,f\r\n# trailing") == "15:a 15:b 15:f 0: "
+}
+
+test "numbers" {
+    assert both("0 -1 12 1.5 -0.25e10 3E-2 7e+1") == "16:0 16:-1 16:12 17:1.5 17:-0.25e10 17:3E-2 17:7e+1 0: "
+}
+
+test "invalid input is rejected by both lexers" {
+    for text in ["01", "1.", "1e", "1a", "1.2.3", ".", "\"abc", "\"a\nb\"", "\"\"\"abc\"\"", "%", "이름"] {
+        if !(both(text).starts_with("t:1:")) { flunk("accepted: $text") }
+    }
+    assert both("type A {\n  b: %\n}") == "t:2:6: Unexpected character '%'"
+}
+
+test "strings and block strings with escapes" {
+    assert both("\"a\\\"b\\\\\" x") == "18:\"a\\\"b\\\\\" 15:x 0: "
+    assert both("\"\"\"a \\\"\"\" \"\" b\"\"\" x") == "19:\"\"\"a \\\"\"\" \"\" b\"\"\" 15:x 0: "
+    assert both("\"한글 문자열 😀\" # 주석 ✓\nx") == "18:\"한글 문자열 😀\" 15:x 0: "
+}
+
+test "byte order mark is skipped" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xEF, 0xBB, 0xBF])
+    b.push_str("type")
+    let src = Source.from_buffer(move b, "t")
+    let toks: Vec<u64> = []
+    lex(src, 0, src.len, mut toks)?
+    assert toks[0] == pack(T_NAME, 3, 4)
+}
+
+priv fn repeat(c: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..n { b.push_str(c) }
+    std.text.from_utf8_lossy(b)
+}
+
+test "names crossing 64 byte block boundaries" {
+    for pad in 0u64..131 {
+        let sp = repeat(" ", pad)
+        for len in [1u64, 2, 63, 64, 65, 127, 128, 129, 200] {
+            let name = repeat("n", len)
+            assert both("$sp$name x") == "15:$name 15:x 0: "
+            assert both("$sp$name") == "15:$name 0: "
+            assert both("$sp\"$name\" $name") == "18:\"$name\" 15:$name 0: "
+            assert both("$sp# $name\n$name") == "15:$name 0: "
+        }
+    }
+}
+
+test "simd and scalar agree on random inputs" {
+    let r = std.rand.seeded(20261216)
+    let pieces = [
+        "type", "Query", "_a1", "{", "}", "(", ")", ":", "!", "[", "]", "@", "$$", "=", "|", "&", "...", " ", "  ",
+        "\n", "\r\n", "\t", ",", "0", "-12", "3.25", "1e5", "\"str\"", "\"es\\\"c\"", "\"\"\"blk\n \"\" x\"\"\"",
+        "# comment\n", "#", "\"", "\"\"\"", "\\", ".", "é", "x\0", "01", "1.", "veryLongIdentifierName_0123456789",
+        "                                                                      ",
+    ]
+    for _i in 0..20000 {
+        let b = std.bytes.Bytes.new()
+        for _k in 0..r.below(60) + 1 { b.push_str(pieces[r.below(pieces.len())]) }
+        let _ = both(std.text.from_utf8_lossy(b))
+    }
+}
+
+test "header mode folds bodies" {
+    let src = bytes_source("type A @d(x: {a: 1}) { a: \"}\" # }\n \"\"\" } \"\"\" b { c } } scalar B", "t")
+    let toks: Vec<u64> = []
+    lex_headers(src, 0, src.len, mut toks)?
+    let bodies: u64 = 0
+    for t in toks {
+        if tok_kind(t) == T_BODY { bodies += 1 }
+    }
+    assert bodies == 1
+    assert tok_kind(toks[toks.len() - 3]) == T_NAME && tok_kind(toks[toks.len() - 4]) == T_BODY
+}

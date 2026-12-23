@@ -1,0 +1,5 @@
+Package {
+    name: "graphdiff"
+    version: "0.1.0"
+    entry: "graphdiff.main"
+}

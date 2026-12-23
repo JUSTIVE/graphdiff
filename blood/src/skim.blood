@@ -1,0 +1,236 @@
+namespace graphdiff
+
+// 파서와 같은 문법을 따라가되 아무것도 만들지 않고 최상위 정의의 경계만 찾습니다.
+//
+// 이름 인터닝·구조체 생성·설명 해시를 하지 않으므로 파싱보다 훨씬 쌉니다. 문법 오류는 파서와 같은
+// 메시지로 냅니다. 증분 diff 는 이 경계로 두 문서에서 바이트가 똑같은 정의를 찾아 파싱을 건너뜁니다.
+
+/// 토큰이 아직 없는 정의의 토큰 번호입니다(파싱이 필요해지면 그때 렉싱).
+pub const NO_TOKENS: u64 = 0xFFFF_FFFF
+
+/// 키가 0 인 정의는 증분 diff 가 항상 파싱합니다(schema 정의, 익명 연산).
+pub const ALWAYS_PARSE: u64 = 0
+
+/// 최상위 정의 하나의 위치와 키입니다.
+@derive(Copy)
+pub struct DefSpan {
+    /// 같은 대상을 가리키는 정의끼리 같은 값입니다. 타입(과 그 extend)·연산은 이름 해시의 짝수,
+    /// 디렉티브·프래그먼트는 홀수입니다.
+    key: u64
+    /// 토큰 배열 안의 범위입니다.
+    from: u64
+    to: u64
+    /// 원본 바이트 범위입니다.
+    start: u64
+    end: u64
+    /// 타입 종류. 타입이 아니면 255 입니다.
+    kind: u8
+    ext: bool
+}
+
+pub fn even_key(b: [u8], start: u64, len: u64) -> u64 {
+    let h = hash_nonzero(b, start, len) & ~1
+    if h == 0 { 2 } else { h }
+}
+
+priv fn name_key(mut c: Cursor, odd: bool) -> u64 fails { SyntaxError } {
+    let t = c.tok()
+    c.skip_name()?
+    let b = c.b
+    if odd { hash_nonzero(b, tok_start(t), tok_len(t)) | 1 } else { even_key(b, tok_start(t), tok_len(t)) }
+}
+
+priv fn finish_span(c: Cursor, first: u64, key: u64, kind: u8, ext: bool) -> DefSpan {
+    DefSpan { key, from: first, to: c.i, start: tok_start(c.toks[first]), end: tok_end(c.toks[c.i - 1]), kind, ext }
+}
+
+// ---- 스키마 -----------------------------------------------------------------
+
+priv fn skim_input_value(mut c: Cursor, mut w: Canon) fails { SyntaxError } {
+    c.skip_description()
+    c.skip_name()?
+    c.expect(T_COLON)?
+    c.skip_type()?
+    if c.skip(T_EQUALS) { c.skip_value(mut w)? }
+    c.skip_directives(mut w)?
+}
+
+priv fn skim_arguments_def(mut c: Cursor, mut w: Canon) fails { SyntaxError } {
+    if !c.skip(T_PAREN_L) { return }
+    while c.kind() != T_PAREN_R {
+        if c.kind() == T_EOF { fail c.error("Unterminated argument list") }
+        skim_input_value(mut c, mut w)?
+    }
+    c.advance()
+}
+
+priv fn skim_block(mut c: Cursor, mut w: Canon, kind: u8) fails { SyntaxError } {
+    // 머리 모드: 본문은 건너뛴 상태입니다.
+    if c.skip(T_BODY) || !c.skip(T_BRACE_L) { return }
+    while c.kind() != T_BRACE_R {
+        if c.kind() == T_EOF { fail c.error("Unterminated definition body") }
+        if kind == K_INPUT {
+            skim_input_value(mut c, mut w)?
+        } else {
+            c.skip_description()
+            c.skip_name()?
+            if kind != K_ENUM {
+                skim_arguments_def(mut c, mut w)?
+                c.expect(T_COLON)?
+                c.skip_type()?
+            }
+            c.skip_directives(mut w)?
+        }
+    }
+    c.advance()
+}
+
+priv fn skim_names(mut c: Cursor, sep: u64) fails { SyntaxError } {
+    let _ = c.skip(sep)
+    c.skip_name()?
+    while c.skip(sep) { c.skip_name()? }
+}
+
+priv fn skim_schema_def(mut c: Cursor, mut w: Canon, ext: bool) fails { SyntaxError } {
+    c.skip_directives(mut w)?
+    if c.skip(T_BODY) { return }
+    if c.kind() != T_BRACE_L && ext { return }
+    c.expect(T_BRACE_L)?
+    while c.kind() != T_BRACE_R {
+        if c.keyword() > KW_SUBSCRIPTION { fail c.expected("operation type") }
+        c.advance()
+        c.expect(T_COLON)?
+        c.skip_name()?
+    }
+    c.advance()
+}
+
+/// toks 의 from 번째부터 Eof 까지를 훑어 정의마다 out 에 하나씩 붙입니다.
+pub fn skim_schema(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
+    let c = Cursor.new(src, toks)
+    let w = Canon.new()
+    c.i = from
+    while c.kind() != T_EOF {
+        let first = c.i
+        c.skip_description()
+        let described = c.i != first
+        if c.kind() != T_NAME { fail c.expected("definition") }
+        let kw = c.keyword()
+        let ext = kw == KW_EXTEND
+        if ext {
+            if described { fail c.error("Extensions cannot have a description") }
+            c.advance()
+            kw = c.keyword()
+        }
+        let key = ALWAYS_PARSE
+        let kind = kind_of_keyword(kw)
+        if kind != 255 {
+            c.advance()
+            key = name_key(mut c, false)?
+            if (kind == K_OBJECT || kind == K_INTERFACE) && c.is_word("implements") {
+                c.advance()
+                skim_names(mut c, T_AMP)?
+            }
+            c.skip_directives(mut w)?
+            if kind == K_UNION {
+                if c.skip(T_EQUALS) { skim_names(mut c, T_PIPE)? }
+            } else if kind != K_SCALAR {
+                skim_block(mut c, mut w, kind)?
+            }
+        } else if kw == KW_SCHEMA {
+            c.advance()
+            skim_schema_def(mut c, mut w, ext)?
+        } else if kw == KW_DIRECTIVE && !ext {
+            c.advance()
+            c.expect(T_AT)?
+            key = name_key(mut c, true)?
+            skim_arguments_def(mut c, mut w)?
+            if c.is_word("repeatable") { c.advance() }
+            c.expect_word("on")?
+            let _ = c.skip(T_PIPE)
+            loop {
+                let _ = c.location()?
+                if !c.skip(T_PIPE) { break }
+            }
+        } else {
+            fail not_a_schema_definition(c, kw)
+        }
+        out.push(finish_span(c, first, key, kind, ext))
+    }
+}
+
+// ---- 실행 문서 --------------------------------------------------------------
+
+priv fn skim_selection_set(mut c: Cursor, mut w: Canon, depth: u64) fails { SyntaxError } {
+    if c.skip(T_BODY) { return }
+    if depth > MAX_SELECTION_DEPTH { fail c.error("Selection set nesting is too deep") }
+    c.expect(T_BRACE_L)?
+    if c.kind() == T_BRACE_R { fail c.error("Selection set cannot be empty") }
+    while c.kind() != T_BRACE_R {
+        if c.kind() == T_EOF { fail c.error("Unterminated selection set") }
+        if c.skip(T_SPREAD) {
+            let on = c.is_word("on")
+            if c.kind() == T_NAME && !on {
+                c.advance()
+                c.skip_directives(mut w)?
+            } else {
+                if on {
+                    c.advance()
+                    c.skip_name()?
+                }
+                c.skip_directives(mut w)?
+                skim_selection_set(mut c, mut w, depth + 1)?
+            }
+        } else {
+            c.skip_name()?
+            if c.skip(T_COLON) { c.skip_name()? }
+            c.skip_arguments(mut w)?
+            c.skip_directives(mut w)?
+            if c.kind() == T_BRACE_L { skim_selection_set(mut c, mut w, depth + 1)? }
+        }
+    }
+    c.advance()
+}
+
+priv fn skim_variables(mut c: Cursor, mut w: Canon) fails { SyntaxError } {
+    if !c.skip(T_PAREN_L) { return }
+    while c.kind() != T_PAREN_R {
+        if c.kind() == T_EOF { fail c.error("Unterminated variable definitions") }
+        c.expect(T_DOLLAR)?
+        c.skip_name()?
+        c.expect(T_COLON)?
+        c.skip_type()?
+        if c.skip(T_EQUALS) { c.skip_value(mut w)? }
+        c.skip_directives(mut w)?
+    }
+    c.advance()
+}
+
+/// 익명 연산은 문서 안 순서로 짝지으므로 건너뛰면 순번이 어긋납니다. 그래서 키를 0 으로 둡니다.
+pub fn skim_query(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
+    let c = Cursor.new(src, toks)
+    let w = Canon.new()
+    c.i = from
+    while c.kind() != T_EOF {
+        let first = c.i
+        let key = ALWAYS_PARSE
+        if c.kind() != T_BRACE_L && c.kind() != T_BODY {
+            let kw = c.keyword()
+            if kw <= KW_SUBSCRIPTION {
+                c.advance()
+                if c.kind() == T_NAME { key = name_key(mut c, false)? }
+                skim_variables(mut c, mut w)?
+            } else if kw == KW_FRAGMENT {
+                c.advance()
+                key = name_key(mut c, true)?
+                c.expect_word("on")?
+                c.skip_name()?
+            } else {
+                fail not_an_executable_definition(c, kw)
+            }
+            c.skip_directives(mut w)?
+        }
+        skim_selection_set(mut c, mut w, 0)?
+        out.push(finish_span(c, first, key, 255, false))
+    }
+}

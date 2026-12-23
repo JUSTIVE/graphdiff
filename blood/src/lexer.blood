@@ -1,0 +1,352 @@
+namespace graphdiff
+
+// GraphQL 렉서입니다.
+//
+// SIMD 경로는 simdjson 의 1단계처럼 64바이트 블록마다 두 비트마스크를 만듭니다.
+//   - ws:   공백 문자(' ', '\t', '\n', '\r', ',')
+//   - name: 이름 문자([A-Za-z0-9_])
+// 다음 토큰 시작은 `ctz(~ws >> off)`, 이름 끝은 `ctz(~name >> off)` 한 번으로 찾습니다.
+// 문자열·주석은 상태가 있어 마스크 대신 64바이트씩 다음 특수 문자까지 건너뜁니다.
+//
+// lex_scalar 는 같은 결과를 내는 바이트 단위 레퍼런스입니다. 테스트에서 SIMD 경로와 비교합니다.
+
+const FULL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn punct_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    t[33] = 1
+    t[36] = 2
+    t[38] = 3
+    t[40] = 4
+    t[41] = 5
+    t[58] = 7
+    t[61] = 8
+    t[64] = 9
+    t[91] = 10
+    t[93] = 11
+    t[123] = 12
+    t[124] = 13
+    t[125] = 14
+    t
+}
+
+/// 한 글자 구두점 바이트 → 토큰 종류. 구두점이 아니면 0 입니다.
+const PUNCT: [u8; 256] = punct_table()
+
+@inline(always)
+pub fn is_ws(c: u8) -> bool { c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t' }
+
+@inline(always)
+@overflow(wrap)
+pub fn is_name_start(c: u8) -> bool { ((c | 0x20) - 97) < 26 || c == '_' }
+
+@inline(always)
+@overflow(wrap)
+pub fn is_digit(c: u8) -> bool { (c - 48) < 10 }
+
+@inline(always)
+pub fn is_name_char(c: u8) -> bool { is_name_start(c) || is_digit(c) }
+
+/// b[at..at+64) 의 공백 마스크. 비트 i 가 바이트 at+i 입니다.
+@inline(always)
+priv fn ws_mask(v: simd<u8, 64>) -> u64 {
+    let a = (v == std.simd.u8x64.splat(' ')) | (v == std.simd.u8x64.splat(','))
+    let b = (v == std.simd.u8x64.splat('\n')) | (v == std.simd.u8x64.splat('\r'))
+    std.simd.boolx64.bitmask(a | b | (v == std.simd.u8x64.splat('\t')))
+}
+
+/// 이름 문자 마스크. (c | 0x20) - 'a' < 26 으로 대소문자 알파벳을 비교 한 번에 가립니다.
+@inline(always)
+priv fn name_mask(v: simd<u8, 64>) -> u64 {
+    let low = v | std.simd.u8x64.splat(0x20)
+    let alpha = std.simd.u8x64.wrapping_sub(low, std.simd.u8x64.splat(97)) < std.simd.u8x64.splat(26)
+    let digit = std.simd.u8x64.wrapping_sub(v, std.simd.u8x64.splat(48)) < std.simd.u8x64.splat(10)
+    std.simd.boolx64.bitmask(alpha | digit | (v == std.simd.u8x64.splat('_')))
+}
+
+// ---- 특수 문자 찾기 -------------------------------------------------------
+// 모두 [pos, len) 에서 처음 나오는 위치를, 없으면 len 을 돌려줍니다.
+// 벡터는 len 을 넘어 읽을 수 있지만 그 자리는 공백 패딩이라 맞을 일이 없습니다.
+
+@overflow(wrap)
+priv fn find2(b: [u8], pos: u64, len: u64, x: u8, y: u8) -> u64 {
+    let i = pos
+    while i < len {
+        let m = std.bytes.mask64_2(b, i, x, y)
+        if m != 0 { return std.num.min(i + m.trailing_zeros(), len) }
+        i += 64
+    }
+    len
+}
+
+@overflow(wrap)
+priv fn find4(b: [u8], pos: u64, len: u64, w: u8, x: u8, y: u8, z: u8) -> u64 {
+    let i = pos
+    while i < len {
+        let m = std.bytes.mask64_4(b, i, w, x, y, z)
+        if m != 0 { return std.num.min(i + m.trailing_zeros(), len) }
+        i += 64
+    }
+    len
+}
+
+// ---- 토큰 하나 ------------------------------------------------------------
+
+priv fn check_len(src: Source, start: u64, end: u64) fails { SyntaxError } {
+    if end - start > MAX_TOKEN { fail src.error("Token is longer than 16 MiB", start) }
+}
+
+/// pos 의 '"' 에서 시작하는 일반 문자열의 끝(닫는 '"' 다음) 위치입니다.
+priv fn scan_string(src: Source, b: [u8], len: u64, pos: u64) -> u64 fails { SyntaxError } {
+    let i = pos + 1
+    loop {
+        let j = find4(b, i, len, '"', '\\', '\n', '\r')
+        if j >= len { fail src.error("Unterminated string", pos) }
+        let c = b[j]
+        if c == '"' { return j + 1 }
+        if c != '\\' { fail src.error("Unterminated string", pos) }
+        i = j + 2
+    }
+}
+
+/// pos 의 '"""' 에서 시작하는 블록 문자열의 끝 위치입니다.
+priv fn scan_block(src: Source, b: [u8], len: u64, pos: u64) -> u64 fails { SyntaxError } {
+    let i = pos + 3
+    loop {
+        let j = find2(b, i, len, '"', '\\')
+        if j >= len { fail src.error("Unterminated block string", pos) }
+        if b[j] == '\\' {
+            i = if b[j + 1] == '"' && b[j + 2] == '"' && b[j + 3] == '"' { j + 4 } else { j + 1 }
+        } else if b[j + 1] == '"' && b[j + 2] == '"' {
+            if j + 3 > len { fail src.error("Unterminated block string", pos) }
+            return j + 3
+        } else {
+            i = j + 1
+        }
+    }
+}
+
+/// open 의 '{' 와 짝 맞는 '}' 다음 위치입니다. 토큰을 만들지 않고 `{` `}` `"` `#` 만 찾아
+/// 깊이·문자열·주석만 따라갑니다.
+///
+/// 블록 하나의 마스크를 다 쓸 때까지 다시 읽지 않습니다(중괄호가 촘촘한 쿼리에서 큰 차이).
+@overflow(wrap)
+priv fn skip_body(src: Source, b: [u8], len: u64, open: u64) -> u64 fails { SyntaxError } {
+    let depth: u64 = 1
+    let at = open + 1
+    while at < len {
+        let m = std.bytes.mask64_4(b, at, '{', '}', '"', '#')
+        let next = at + 64
+        while m != 0 {
+            let j = at + m.trailing_zeros()
+            if j >= len { break }
+            let c = b[j]
+            if c == '{' {
+                depth += 1
+            } else if c == '}' {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            } else {
+                next = if c == '#' {
+                    find2(b, j + 1, len, '\n', '\r')
+                } else if b[j + 1] == '"' && b[j + 2] == '"' {
+                    scan_block(src, b, len, j)?
+                } else {
+                    scan_string(src, b, len, j)?
+                }
+                break
+            }
+            m = m & (m - 1)
+        }
+        at = next
+    }
+    fail src.error("Unterminated definition body", open)
+}
+
+priv fn lex_number(src: Source, b: [u8], pos: u64, mut out: Vec<u64>) -> u64 fails { SyntaxError } {
+    let i = pos
+    if b[i] == '-' { i += 1 }
+    if b[i] == '0' {
+        i += 1
+        if is_digit(b[i]) { fail src.error("Invalid number, unexpected digit after 0", i) }
+    } else if is_digit(b[i]) {
+        while is_digit(b[i]) { i += 1 }
+    } else {
+        fail src.error("Invalid number, expected digit", i)
+    }
+    let kind = T_INT
+    if b[i] == '.' {
+        kind = T_FLOAT
+        i += 1
+        if !is_digit(b[i]) { fail src.error("Invalid number, expected digit after '.'", i) }
+        while is_digit(b[i]) { i += 1 }
+    }
+    if b[i] == 'e' || b[i] == 'E' {
+        kind = T_FLOAT
+        i += 1
+        if b[i] == '+' || b[i] == '-' { i += 1 }
+        if !is_digit(b[i]) { fail src.error("Invalid number, expected digit in exponent", i) }
+        while is_digit(b[i]) { i += 1 }
+    }
+    if is_name_start(b[i]) || b[i] == '.' {
+        fail src.error("Invalid number, unexpected character after number", i)
+    }
+    check_len(src, pos, i)?
+    out.push(pack(kind, pos, i - pos))
+    i
+}
+
+@cold
+priv fn unexpected(src: Source, c: u8, pos: u64) -> SyntaxError {
+    if c >= 32 && c < 127 {
+        let ch = std.text.from_utf8_lossy([c])
+        return src.error("Unexpected character '$ch'", pos)
+    }
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(c.to_u64(), 2, .Upper)
+    src.error("Unexpected character 0x${std.text.from_utf8_lossy(hex)}", pos)
+}
+
+/// 이름·공백·한 글자 구두점이 아닌 토큰 하나를 읽거나 주석을 건너뛰고, 다음 위치를 돌려줍니다.
+priv fn lex_other(src: Source, b: [u8], len: u64, pos: u64, mut out: Vec<u64>) -> u64 fails { SyntaxError } {
+    let c = b[pos]
+    if c == '#' { return find2(b, pos + 1, len, '\n', '\r') }
+    if c == '"' {
+        let block = b[pos + 1] == '"' && b[pos + 2] == '"'
+        let end = if block { scan_block(src, b, len, pos)? } else { scan_string(src, b, len, pos)? }
+        check_len(src, pos, end)?
+        out.push(pack(if block { T_BLOCK } else { T_STRING }, pos, end - pos))
+        return end
+    }
+    if c == '-' || is_digit(c) { return lex_number(src, b, pos, mut out)? }
+    if c == '.' {
+        if b[pos + 1] == '.' && b[pos + 2] == '.' {
+            out.push(pack(T_SPREAD, pos, 3))
+            return pos + 3
+        }
+        fail src.error("Unexpected '.', did you mean '...'?", pos)
+    }
+    let k = PUNCT[c.to_u64()].to_u64()
+    if k == T_EOF { fail unexpected(src, c, pos) }
+    out.push(pack(k, pos, 1))
+    pos + 1
+}
+
+priv fn bom_len(b: [u8], len: u64) -> u64 {
+    if len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+}
+
+// ---- 전체 -----------------------------------------------------------------
+// [start, stop) 만 렉싱해 out 뒤에 붙입니다. stop 을 넘는 토큰(끝나지 않은 문자열 등)은 오류입니다.
+// stop 은 입력 끝이거나 줄 시작이어야 합니다(이름·숫자가 stop 을 넘지 않도록). 끝에 Eof 를 붙입니다.
+
+/// 바이트 단위 레퍼런스 렉서입니다.
+pub fn lex_scalar(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { SyntaxError } {
+    let b = src.bytes.view_of()
+    let pos = if start == 0 { bom_len(b, stop) } else { start }
+    while pos < stop {
+        let c = b[pos]
+        if is_ws(c) {
+            pos += 1
+        } else if is_name_start(c) {
+            let s = pos
+            while is_name_char(b[pos]) { pos += 1 }
+            check_len(src, s, pos)?
+            out.push(pack(T_NAME, s, pos - s))
+        } else {
+            pos = lex_other(src, b, stop, pos, mut out)?
+        }
+    }
+    out.push(pack(T_EOF, stop, 0))
+}
+
+/// 64바이트 블록 비트마스크로 공백과 이름을 건너뛰는 SIMD 렉서입니다.
+@overflow(wrap)
+pub fn lex(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { SyntaxError } {
+    let b = src.bytes.view_of()
+    let pos = if start == 0 { bom_len(b, stop) } else { start }
+    let block = FULL
+    let ws: u64 = 0
+    let nm: u64 = 0
+    while pos < stop {
+        let at = pos & ~63
+        if at != block {
+            let v = std.simd.u8x64.load_slice(b, at)
+            ws = ws_mask(v)
+            nm = name_mask(v)
+            block = at
+        }
+        let solid = ~ws >> (pos - at)
+        if solid == 0 {
+            pos = at + 64
+            continue
+        }
+        pos += solid.trailing_zeros()
+        if pos >= stop { break }
+        let off = pos - at
+        let c = b[pos]
+        if ((nm >> off) & 1) != 0 && !is_digit(c) {
+            let s = pos
+            let rest = ~nm >> off
+            if rest != 0 {
+                pos += rest.trailing_zeros()
+            } else {
+                // 이름이 다음 블록으로 넘어갑니다. 패딩은 공백이라 len 안에서 반드시 끝납니다.
+                loop {
+                    block += 64
+                    let v = std.simd.u8x64.load_slice(b, block)
+                    ws = ws_mask(v)
+                    nm = name_mask(v)
+                    if nm != FULL { break }
+                }
+                pos = block + (~nm).trailing_zeros()
+                check_len(src, s, pos)?
+            }
+            out.push(pack(T_NAME, s, pos - s))
+        } else {
+            // 한 글자 구두점은 함수 호출 없이 표 조회로 바로 처리합니다(가장 흔한 경우).
+            let k = PUNCT[c.to_u64()].to_u64()
+            if k != T_EOF {
+                out.push(pack(k, pos, 1))
+                pos += 1
+            } else {
+                pos = lex_other(src, b, stop, pos, mut out)?
+            }
+        }
+    }
+    out.push(pack(T_EOF, stop, 0))
+}
+
+/// 머리 모드: 정의의 머리(설명·키워드·이름·implements·디렉티브·변수)만 토큰으로 만들고, 괄호 밖
+/// 맨 바깥 `{ … }` 본문은 건너뛰어 Body 토큰 하나로 둡니다. 증분 diff 가 정의 경계와 키만 싸게 얻을 때
+/// 씁니다. 본문 안 문법은 검사하지 않습니다(끝나지 않은 문자열·본문은 오류).
+pub fn lex_headers(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { SyntaxError } {
+    let b = src.bytes.view_of()
+    let pos = if start == 0 { bom_len(b, stop) } else { start }
+    // ( 와 [ 의 깊이. 그 안의 `{` 는 값(객체)이라 본문이 아닙니다.
+    let depth: u64 = 0
+    while pos < stop {
+        let c = b[pos]
+        if is_ws(c) {
+            pos += 1
+        } else if is_name_start(c) {
+            let s = pos
+            while is_name_char(b[pos]) { pos += 1 }
+            check_len(src, s, pos)?
+            out.push(pack(T_NAME, s, pos - s))
+        } else if c == '{' && depth == 0 {
+            let end = skip_body(src, b, stop, pos)?
+            check_len(src, pos, end)?
+            out.push(pack(T_BODY, pos, end - pos))
+            pos = end
+        } else {
+            if c == '(' || c == '[' {
+                depth += 1
+            } else if (c == ')' || c == ']') && depth > 0 {
+                depth -= 1
+            }
+            pos = lex_other(src, b, stop, pos, mut out)?
+        }
+    }
+    out.push(pack(T_EOF, stop, 0))
+}

@@ -1,0 +1,168 @@
+namespace graphdiff
+
+priv fn base_schema(mut r: std.rand.Rng) -> Vec<str> {
+    let v: Vec<str> = ["schema { query: Query }", "type Query {"]
+    for i in 0..10 { v.push("  t$i(id: ID!, first: Int = 10): T$i") }
+    v.push("}")
+    for i in 0..20 {
+        let k = i % 5
+        if k == 0 {
+            v.push("enum E$i {")
+            v.push("  A")
+            v.push("  B")
+            v.push("  C")
+        } else if k == 1 {
+            v.push("input I$i {")
+            v.push("  a: Int")
+            v.push("  b: String!")
+        } else if k == 2 {
+            v.push("union U$i = T${i - 2} | T${i - 1}")
+            continue
+        } else {
+            v.push("\"\"\"")
+            v.push("Type $i")
+            v.push("\"\"\"")
+            v.push("type T$i implements Node {")
+            for f in 0..3 + r.below(4) { v.push("  f$f(x: Int): String") }
+            v.push("  id: ID!")
+        }
+        v.push("}")
+    }
+    v.push("interface Node {")
+    v.push("  id: ID!")
+    v.push("}")
+    v.push("directive @tag(name: String) repeatable on FIELD_DEFINITION | OBJECT")
+    v.push("scalar Date")
+    v
+}
+
+/// 줄 단위로 바꿉니다. 가끔 중복 필드 같은 의미 오류도 만들어 오류 경로를 함께 봅니다.
+priv fn mutate_schema(mut r: std.rand.Rng, from: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for l in from { v.push(l.clone()) }
+    for _i in 0..1 + r.below(4) {
+        let i = r.below(v.len())
+        let line = v[i].clone()
+        let k = r.below(9)
+        let field = line.starts_with("  f")
+        if k == 0 && field { v[i] = "$line!" }
+        if k == 1 && field { v[i] = line.replace("(x: Int)", "(x: Int!)") }
+        if k == 2 && field { v[i] = line.replace("  f", "  g") }
+        if k == 3 && line == "  B" { v[i] = "  B @deprecated" }
+        if k == 4 && line == "  C" { v[i] = "  D" }
+        if k == 5 { v[i] = "extend type T${r.below(20)} @tag(name: \"x\")\n$line" }
+        if k == 6 { v[i] = "type Extra${r.below(5)} { a: Int }\n$line" }
+        if k == 7 && line.starts_with("type ") { v[i] = "  $line" }
+        if k == 8 && line.starts_with("  t") { v[i] = line.replace("first: Int = 10", "first: Int = 20") }
+    }
+    v
+}
+
+priv fn join(v: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for l in v {
+        b.push_str(l)
+        b.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+test "incremental equals full on random schema mutations" {
+    let r = std.rand.seeded(4242)
+    let failures: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        for _i in 0..400 {
+            let a = base_schema(mut r)
+            let b = mutate_schema(mut r, a)
+            let c = mutate_schema(mut r, b)
+            assert !strict<SchemaDoc>(join(a), join(a)).starts_with("error")
+            if agree<SchemaDoc>(join(a), join(b)).starts_with("error") { failures += 1 }
+            let _ = agree<SchemaDoc>(join(b), join(c))
+            let _ = agree<SchemaDoc>(join(c), join(a))
+        }
+    }
+    if !(failures < 200) { flunk("too many mutations break the syntax: $failures") }
+}
+
+priv fn push_selections(mut r: std.rand.Rng, mut v: Vec<str>, depth: u64, indent: str) {
+    v.push("${indent}id")
+    for k in 0..2 + r.below(4) {
+        let alias = if r.below(4) == 0 { "a$k: " } else { "" }
+        let args = if r.below(3) == 0 { "(first: 10)" } else { "" }
+        if depth < 3 && r.below(3) == 0 {
+            v.push("$indent${alias}f$k$args {")
+            push_selections(mut r, mut v, depth + 1, "$indent  ")
+            v.push("$indent}")
+        } else {
+            v.push("$indent${alias}f$k$args")
+        }
+    }
+    if r.below(4) == 0 { v.push("$indent...Common") }
+}
+
+/// 인자 값의 블록 문자열 안에 맨 앞 칸 `}` 줄을 넣어, 조각 경계 추측이 문자열 안에 떨어지는 경우를 만듭니다.
+priv fn base_queries(mut r: std.rand.Rng) -> Vec<str> {
+    let v: Vec<str> = []
+    for i in 0..5 + r.below(8) {
+        v.push(if r.below(6) == 0 { "{" } else { "query Op$i($$id: ID!, $$n: Int = 10) {" })
+        push_selections(mut r, mut v, 0, "  ")
+        v.push("}")
+        v.push("")
+    }
+    v.push("fragment Common on Node {\n  id\n  text(format: \"\"\"\n}\n\n\"\"\")\n}")
+    v
+}
+
+priv fn mutate_queries(mut r: std.rand.Rng, from: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for l in from { v.push(l.clone()) }
+    for _i in 0..1 + r.below(3) {
+        let i = r.below(v.len())
+        let line = v[i].clone()
+        let k = r.below(8)
+        if k == 0 && line.starts_with("  ") && !line.ends_with("{") && !line.ends_with("}") { v[i] = "${line}Renamed" }
+        if k == 1 { v[i] = line.replace("(first: 10)", "(first: 20)") }
+        if k == 2 { v[i] = line.replace("$$n: Int = 10", "$$n: Int!") }
+        if k == 3 && line.ends_with(" id") { v[i] = "$line\n  extra" }
+        if k == 4 { v[i] = "query Added${r.below(3)} { x }\n$line" }
+        if k == 5 && line.starts_with("query Op") { v[i] = line.replace("query", "mutation") }
+        if k == 6 && line == "{" { v[i] = "query Named {" }
+        if k == 7 { v[i] = line.replace(": f", ": g") }
+    }
+    v
+}
+
+test "incremental equals full on random query mutations" {
+    let r = std.rand.seeded(777)
+    provide { std.tasks.PoolTasks } {
+        for _i in 0..300 {
+            let a = base_queries(mut r)
+            let b = mutate_queries(mut r, a)
+            let c = mutate_queries(mut r, b)
+            assert !strict<QueryDoc>(join(a), join(a)).starts_with("error")
+            let _ = agree<QueryDoc>(join(a), join(b))
+            let _ = agree<QueryDoc>(join(b), join(c))
+            let _ = agree<QueryDoc>(join(c), join(a))
+        }
+    }
+}
+
+/// 머리 모드와 맞추기는 실패하면 조용히 전체 경로로 넘어가므로, 올바른 입력에서 실제로 쓰였는지 봅니다.
+/// 그렇지 않으면 위 동등성 테스트가 그 경로들을 검증하지 못합니다.
+test "valid documents take the header and align paths" {
+    let r = std.rand.seeded(5)
+    let aligned: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        for _i in 0..100 {
+            let a = base_schema(mut r)
+            let old = bytes_source(join(a), "old")
+            let new = bytes_source(join(mutate_schema(mut r, a)), "new")
+            let par = Tuning { chunk: 48, parallel_bytes: 0, parallel_tokens: 0, headers: true, max_changed: 0 }
+            assert prepare_fast<SchemaDoc>(old, old, par) is .Ready(_)
+            if prepare_fast<SchemaDoc>(old, new, Tuning { max_changed: 50, ..par }) is .Ready(p) {
+                if p.matched.len() > 0 { aligned += 1 }
+            }
+        }
+    }
+    if !(aligned >= 60) { flunk("aligned only $aligned of 100") }
+}

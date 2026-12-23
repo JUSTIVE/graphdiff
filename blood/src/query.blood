@@ -1,0 +1,218 @@
+namespace graphdiff
+
+// 선택의 종류입니다.
+pub const S_FIELD: u8 = 0
+pub const S_SPREAD: u8 = 1
+pub const S_INLINE: u8 = 2
+
+pub const MAX_SELECTION_DEPTH: u64 = 512
+
+/// 선택 하나입니다. 자식·형제를 번호 연결 리스트로 담아 트리 전체가 배열 하나에 들어갑니다.
+@derive(Copy)
+pub struct Selection {
+    kind: u8
+    /// 필드 별칭 id. 없으면 NONE 입니다.
+    alias: u32
+    /// 필드 이름, 프래그먼트 이름, 또는 인라인 프래그먼트의 타입 조건(없으면 NONE)입니다.
+    name: u32
+    /// 정규화한 인자 id 입니다.
+    args: u32
+    dirs: u32
+    child: u32
+    next: u32
+}
+
+/// 응답에서 이 필드가 놓이는 키(별칭이 있으면 별칭)입니다.
+@inline(always)
+pub fn Selection.response_key(s: Selection) -> u32 { if s.alias != NONE { s.alias } else { s.name } }
+
+@derive(Copy)
+pub struct VariableDef { ty: u64, name: u32, default: u32, dirs: u32 }
+
+@derive(Copy)
+pub struct OperationDef {
+    /// KW_QUERY, KW_MUTATION, KW_SUBSCRIPTION 중 하나입니다.
+    kind: u32
+    /// 익명 연산이면 NONE 입니다.
+    name: u32
+    vars: Span32
+    dirs: u32
+    first: u32
+}
+
+@derive(Copy)
+pub struct FragmentDef { name: u32, on: u32, dirs: u32, first: u32 }
+
+pub struct QueryDoc {
+    ops: Vec<OperationDef>
+    frags: Vec<FragmentDef>
+    vars: Vec<VariableDef>
+    sels: Vec<Selection>
+}
+
+priv struct QueryParser { c: Cursor, w: Canon, doc: QueryDoc }
+
+priv fn QueryParser.selection_set(mut p: QueryParser, mut it: Interner, depth: u64) -> u32 fails { SyntaxError } {
+    if depth > MAX_SELECTION_DEPTH { fail p.c.error("Selection set nesting is too deep") }
+    p.c.expect(T_BRACE_L)?
+    let first = NONE
+    let prev = NONE
+    while p.c.kind() != T_BRACE_R {
+        if p.c.kind() == T_EOF { fail p.c.error("Unterminated selection set") }
+        let at = p.selection(mut it, depth)?
+        if prev == NONE { first = at } else { p.doc.sels[prev.to_u64()].next = at }
+        prev = at
+    }
+    if first == NONE { fail p.c.error("Selection set cannot be empty") }
+    p.c.advance()
+    first
+}
+
+priv fn QueryParser.selection(mut p: QueryParser, mut it: Interner, depth: u64) -> u32 fails { SyntaxError } {
+    let s = Selection { kind: S_FIELD, alias: NONE, name: NONE, args: NONE, dirs: NONE, child: NONE, next: NONE }
+    if p.c.skip(T_SPREAD) {
+        let on = p.c.is_word("on")
+        if p.c.kind() == T_NAME && !on {
+            s.kind = S_SPREAD
+            s.name = p.c.name(mut it)?
+            s.dirs = p.c.directives(mut p.w, mut it, false)?.id
+        } else {
+            s.kind = S_INLINE
+            if on {
+                p.c.advance()
+                s.name = p.c.name(mut it)?
+            }
+            s.dirs = p.c.directives(mut p.w, mut it, false)?.id
+            s.child = p.selection_set(mut it, depth + 1)?
+        }
+    } else {
+        s.name = p.c.name(mut it)?
+        if p.c.skip(T_COLON) {
+            s.alias = s.name
+            s.name = p.c.name(mut it)?
+        }
+        s.args = p.c.arguments(mut p.w, mut it)?
+        s.dirs = p.c.directives(mut p.w, mut it, false)?.id
+        if p.c.kind() == T_BRACE_L { s.child = p.selection_set(mut it, depth + 1)? }
+    }
+    p.doc.sels.push(s)
+    (p.doc.sels.len() - 1).to_u32()
+}
+
+priv fn QueryParser.variables(mut p: QueryParser, mut it: Interner) -> Span32 fails { SyntaxError } {
+    let start = p.doc.vars.len()
+    if p.c.skip(T_PAREN_L) {
+        while p.c.kind() != T_PAREN_R {
+            if p.c.kind() == T_EOF { fail p.c.error("Unterminated variable definitions") }
+            p.c.expect(T_DOLLAR)?
+            let name = p.c.name(mut it)?
+            p.c.expect(T_COLON)?
+            let ty = p.c.type_of(mut it)?
+            let default = if p.c.skip(T_EQUALS) { p.c.value(mut p.w, mut it)? } else { NONE }
+            let dirs = p.c.directives(mut p.w, mut it, false)?.id
+            p.doc.vars.push(VariableDef { ty, name, default, dirs })
+        }
+        p.c.advance()
+    }
+    Span32.of(start, p.doc.vars.len())
+}
+
+/// 정의 시작 토큰이 실행 문서에 올 수 없는 것일 때의 오류입니다.
+@cold
+pub fn not_an_executable_definition(c: Cursor, kw: u32) -> SyntaxError {
+    if c.kind() == T_STRING || c.kind() == T_BLOCK || (kw >= KW_SCHEMA && kw != NONE) {
+        return c.error("Type system definitions are not allowed in an executable document")
+    }
+    c.error("Unexpected ${c.describe()}")
+}
+
+priv fn QueryParser.definition(mut p: QueryParser, mut it: Interner) fails { SyntaxError } {
+    if p.c.kind() == T_BRACE_L {
+        let first = p.selection_set(mut it, 0)?
+        p.doc.ops.push(OperationDef { kind: KW_QUERY, name: NONE, vars: Span32 {}, dirs: NONE, first })
+        return
+    }
+    let kw = p.c.keyword()
+    if kw <= KW_SUBSCRIPTION {
+        p.c.advance()
+        let name = if p.c.kind() == T_NAME { p.c.name(mut it)? } else { NONE }
+        let vars = p.variables(mut it)?
+        let dirs = p.c.directives(mut p.w, mut it, false)?.id
+        let first = p.selection_set(mut it, 0)?
+        p.doc.ops.push(OperationDef { kind: kw, name, vars, dirs, first })
+    } else if kw == KW_FRAGMENT {
+        p.c.advance()
+        let name = p.c.name(mut it)?
+        p.c.expect_word("on")?
+        let on = p.c.name(mut it)?
+        let dirs = p.c.directives(mut p.w, mut it, false)?.id
+        let first = p.selection_set(mut it, 0)?
+        p.doc.frags.push(FragmentDef { name, on, dirs, first })
+    } else {
+        fail not_an_executable_definition(p.c, kw)
+    }
+}
+
+pub fn parse_query(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> QueryDoc fails { SyntaxError } {
+    let work = scope.tokens(toks.len())
+    let p = QueryParser {
+        c: Cursor.new(src, toks),
+        w: Canon.new(),
+        doc: QueryDoc { ops: [], frags: [], vars: [], sels: Vec.with_capacity(work / 3 + 4) },
+    }
+    match scope {
+        .Whole => {
+            while p.c.kind() != T_EOF { p.definition(mut it)? }
+        }
+        .Only { ranges, .. } => {
+            for r in ranges {
+                p.c.i = r.from
+                p.definition(mut it)?
+                if p.c.i != r.to { fail p.c.error("Definition boundary mismatch between skim and parse") }
+            }
+        }
+    }
+    let seen: Vec<u32> = Vec.filled(it.count(), 0)
+    for o in p.doc.ops {
+        if o.name == NONE { continue }
+        if seen[o.name.to_u64()] == 1 {
+            let word = std.text.from_utf8_lossy(it.text(o.name))
+            fail src.error("Duplicate operation name '$word'", 0)
+        }
+        seen[o.name.to_u64()] = 1
+    }
+    for f in p.doc.frags {
+        if seen[f.name.to_u64()] >= 2 {
+            let word = std.text.from_utf8_lossy(it.text(f.name))
+            fail src.error("Duplicate fragment name '$word'", 0)
+        }
+        seen[f.name.to_u64()] = 2
+    }
+    let QueryParser { doc, .. } = move p
+    doc
+}
+
+/// 다른 인터너로 파싱한 문서의 id 를 옮깁니다. 쿼리 diff 는 이름 id 순서에 기대지 않으므로 다시 정렬하지 않습니다.
+pub fn QueryDoc.remap(mut d: QueryDoc, map: [u32]) {
+    for o in mut d.ops {
+        o.name = remap_id(map, o.name)
+        o.dirs = remap_id(map, o.dirs)
+    }
+    for f in mut d.frags {
+        f.name = remap_id(map, f.name)
+        f.on = remap_id(map, f.on)
+        f.dirs = remap_id(map, f.dirs)
+    }
+    for v in mut d.vars {
+        v.ty = remap_type(map, v.ty)
+        v.name = remap_id(map, v.name)
+        v.default = remap_id(map, v.default)
+        v.dirs = remap_id(map, v.dirs)
+    }
+    for s in mut d.sels {
+        s.alias = remap_id(map, s.alias)
+        s.name = remap_id(map, s.name)
+        s.args = remap_id(map, s.args)
+        s.dirs = remap_id(map, s.dirs)
+    }
+}

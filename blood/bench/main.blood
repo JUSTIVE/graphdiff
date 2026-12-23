@@ -1,0 +1,83 @@
+namespace graphdiff_bench
+
+// 인프로세스 벤치입니다. 파일 읽기·프로세스 시작을 빼고 단계마다 시간을 잽니다.
+//
+//     blood build graphdiff_bench.main -o OUT && OUT DATA_DIR [이름 ...]
+//
+// F# 판의 `GraphDiff.Bench profile` 과 같은 방식입니다: 다른 프로세스 부하에 덜 흔들리도록
+// 묶음 10개의 평균 중 최솟값을 씁니다.
+
+priv fn load(path: str) -> graphdiff.Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut b)?
+    graphdiff.Source.from_buffer(move b, path)
+}
+
+@derive(Copy)
+priv struct Timing { best_ns: u64, result: u64 }
+
+priv fn time(rounds: u64, f: () -> u64 fails E) -> Timing fails E {
+    let last: u64 = 0
+    for _i in 0..std.num.max(rounds / 5, 10) { last = f()? }
+    let best: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for _k in 0..10 {
+        let t = std.perf.now_ns()
+        for _i in 0..rounds / 10 { last = f()? }
+        best = std.num.min(best, (std.perf.now_ns() - t) / (rounds / 10))
+    }
+    Timing { best_ns: best, result: last }
+}
+
+priv fn show(label: str, t: Timing) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let us = t.best_ns / 1000
+    std.sys.Stdio.write_out("  $label ${us / 1000}.${us / 100 % 10}${us / 10 % 10}${us % 10} ms  (${t.result})\n")?
+}
+
+priv fn measure<G: graphdiff.Grammar>(old: graphdiff.Source, new: graphdiff.Source, rounds: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, graphdiff.SyntaxError } {
+    let t = time(rounds) {
+        let toks: Vec<u64> = Vec.with_capacity(old.len / 6 + 64)
+        graphdiff.lex_scalar(old, 0, old.len, mut toks)?
+        toks.len()
+    }?
+    show("lex (scalar)", t)?
+    t = time(rounds) {
+        let toks: Vec<u64> = Vec.with_capacity(old.len / 6 + 64)
+        graphdiff.lex(old, 0, old.len, mut toks)?
+        toks.len()
+    }?
+    show("lex (simd)", t)?
+    t = time(rounds) {
+        let it = graphdiff.Interner.new()
+        let _ = graphdiff.parse_whole<G>(mut it, old)?
+        it.count()
+    }?
+    show("parse", t)?
+    t = time(rounds) { graphdiff.diff_strict<G>(old, new)?.changes.len() }?
+    show("full diff", t)?
+    t = time(rounds) { graphdiff.diff_incremental<G>(old, new, graphdiff.Tuning {})?.changes.len() }?
+    show("incremental diff", t)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, graphdiff.SyntaxError } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: bench DATA_DIR [NAME ...]")
+        return
+    }
+    let names: Vec<str> = ["github-few", "github", "synthetic", "queries-few", "queries"]
+    if args.len() > 1 { names = args.slice(1, args.len()) }
+    provide { std.tasks.PoolTasks } {
+        for name in names {
+            let old = load("${args[0]}/$name.graphql")?
+            let new = load("${args[0]}/$name-new.graphql")?
+            std.sys.Stdio.write_out("$name (${old.len} bytes)\n")?
+            if name.starts_with("queries") {
+                measure<graphdiff.QueryDoc>(old, new, 50)?
+            } else {
+                measure<graphdiff.SchemaDoc>(old, new, 200)?
+            }
+        }
+    }
+}

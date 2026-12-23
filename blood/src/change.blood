@@ -1,0 +1,142 @@
+namespace graphdiff
+
+// 변경이 기존 사용처에 주는 영향입니다.
+/// 기존 사용처가 그대로 동작합니다.
+pub const SAFE: u8 = 0
+/// 기존 사용처는 동작하지만 결과나 동작이 달라질 수 있습니다.
+pub const DANGEROUS: u8 = 1
+/// 기존 사용처가 깨집니다.
+pub const BREAKING: u8 = 2
+
+/// 선언 순서가 같은 경로 안에서 변경을 늘어놓는 순서입니다.
+@derive(Copy, Eq, Ord, Show)
+pub enum ChangeKind {
+    TypeAdded
+    TypeRemoved
+    TypeKindChanged
+    FieldAdded
+    FieldRemoved
+    FieldTypeChanged
+    ArgumentAdded
+    ArgumentRemoved
+    ArgumentTypeChanged
+    DefaultValueChanged
+    InputFieldAdded
+    InputFieldRemoved
+    InputFieldTypeChanged
+    EnumValueAdded
+    EnumValueRemoved
+    UnionMemberAdded
+    UnionMemberRemoved
+    InterfaceAdded
+    InterfaceRemoved
+    DirectiveAdded
+    DirectiveRemoved
+    DirectiveLocationAdded
+    DirectiveLocationRemoved
+    DirectiveRepeatableChanged
+    RootTypeChanged
+    DescriptionChanged
+    DeprecationAdded
+    DeprecationRemoved
+    DeprecationReasonChanged
+    DirectiveUsageChanged
+    OperationAdded
+    OperationRemoved
+    OperationKindChanged
+    VariableAdded
+    VariableRemoved
+    VariableTypeChanged
+    SelectionAdded
+    SelectionRemoved
+    SelectionFieldChanged
+    SelectionArgumentsChanged
+    FragmentAdded
+    FragmentRemoved
+    FragmentTypeConditionChanged
+}
+
+/// 변경 하나입니다. 경로와 메시지는 Report 의 바이트 버퍼 하나에 이어 붙어 있습니다.
+@derive(Copy)
+pub struct Change {
+    pub kind: ChangeKind
+    pub severity: u8
+    path: u64
+    message: u64
+    end: u64
+}
+
+/// diff 결과입니다. finish 뒤에는 changes 가 경로 순(같은 경로 안에서는 종류 순)입니다.
+pub struct Report {
+    pub changes: Vec<Change>
+    text: std.bytes.Bytes
+    /// 지금 들어와 있는 자리의 경로. enter·leave 로 늘이고 줄이며, open 이 그대로 복사합니다.
+    path: std.bytes.Bytes
+}
+
+pub fn Report.new() -> Report {
+    Report { changes: [], text: std.bytes.Bytes.new(), path: std.bytes.Bytes.new() }
+}
+
+/// 경로는 `Type.field.argument`, `@directive.argument`, `Operation.field.child` 꼴입니다.
+pub fn Report.path_of(r: Report, c: Change) -> [u8] from { r } { r.text.view_range(c.path, c.message) }
+
+pub fn Report.message_of(r: Report, c: Change) -> [u8] from { r } { r.text.view_range(c.message, c.end) }
+
+/// 경로를 parts 로 새로 시작합니다.
+pub fn Report.at(mut r: Report, prefix: str, name: [u8]) {
+    r.path.clear()
+    r.path.push_str(prefix)
+    r.path.push_bytes(name)
+}
+
+/// 경로에 `.prefix name` 을 붙이고, leave 에 넘길 이전 길이를 돌려줍니다.
+pub fn Report.enter(mut r: Report, prefix: str, name: [u8]) -> u64 {
+    let mark = r.path.len()
+    r.path.push_byte('.')
+    r.path.push_str(prefix)
+    r.path.push_bytes(name)
+    mark
+}
+
+pub fn Report.leave(mut r: Report, mark: u64) { r.path.truncate(mark) }
+
+/// 지금 경로에 변경 하나를 엽니다. 메시지는 이어지는 say·raw·here 로 붙이고, 다음 open 이나 finish 가 닫습니다.
+pub fn Report.open(mut r: Report, kind: ChangeKind, severity: u8) {
+    r.close()
+    let at = r.text.len()
+    r.text.push_bytes(r.path.view_of())
+    r.changes.push(Change { kind, severity, path: at, message: r.text.len(), end: 0 })
+}
+
+pub fn Report.say(mut r: Report, s: str) { r.text.push_str(s) }
+
+pub fn Report.raw(mut r: Report, b: [u8]) { r.text.push_bytes(b) }
+
+/// 메시지에 지금 경로를 붙입니다.
+pub fn Report.here(mut r: Report) { r.text.push_bytes(r.path.view_of()) }
+
+pub fn Report.ty(mut r: Report, it: Interner, t: u64) { push_type(mut r.text, it, t) }
+
+priv fn Report.close(mut r: Report) {
+    let n = r.changes.len()
+    if n > 0 && r.changes[n - 1].end == 0 { r.changes[n - 1].end = r.text.len() }
+}
+
+pub fn Report.count(r: Report, severity: u8) -> u64 {
+    let n: u64 = 0
+    for c in r.changes {
+        if c.severity == severity { n += 1 }
+    }
+    n
+}
+
+pub fn Report.finish(mut r: Report) {
+    r.close()
+    let text = r.text.view_of()
+    // sort_by 는 안정 정렬이라 경로·종류가 같으면 나온 순서를 지킵니다.
+    r.changes.sort_by { a, b =>
+        let c = std.bytes.cmp(text[a.path..a.message], text[b.path..b.message])
+        if c is .Equal { a.kind.cmp(b.kind) } else { c }
+    }
+}

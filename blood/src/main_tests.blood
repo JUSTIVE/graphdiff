@@ -1,0 +1,76 @@
+namespace graphdiff
+
+/// 메모리 파일 old·new 를 두고 CLI 를 돌려 `종료 코드 | stdout | stderr` 를 돌려줍니다.
+priv fn cli_run(old: str, new: str, args: [str]) -> str needs { std.tasks.Tasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        try {
+            std.sys.Fs.write("old.graphql", std.bytes.of_str(old))?
+            std.sys.Fs.write("new.graphql", std.bytes.of_str(new))?
+            let code = cli(args)
+            "$code | ${std.sys.Stdio.Capture.stdout_text()?} | ${std.sys.Stdio.Capture.stderr_text()?}"
+        } catch {
+            std.sys.IoError { path, .. } => "cannot write $path"
+            std.Malformed => "output is not UTF-8"
+        }
+    }
+}
+
+test "breaking change exits 1" {
+    provide { std.tasks.PoolTasks } {
+        assert cli_run("type Q { a: Int }", "type Q { b: Int }", ["schema", "old.graphql", "new.graphql"])
+            == "1 | Breaking changes (1)\n  ✖ Field 'Q.a' was removed\n\nSafe changes (1)\n  ✔ Field 'Q.b: Int' was added\n\n1 breaking, 0 dangerous, 1 safe\n | "
+    }
+}
+
+test "no changes exits 0" {
+    provide { std.tasks.PoolTasks } {
+        assert cli_run("scalar A", "scalar A", ["schema", "old.graphql", "new.graphql"]) == "0 | No changes.\n | "
+    }
+}
+
+test "fail-on threshold" {
+    provide { std.tasks.PoolTasks } {
+        // 변경은 dangerous(enum 값 추가) 하나뿐입니다.
+        for (level, code) in [("never", "0"), ("breaking", "0"), ("dangerous", "1"), ("safe", "1")] {
+            assert cli_run("enum E { A }", "enum E { A B }", ["schema", "old.graphql", "new.graphql", "--fail-on", level.clone()]).starts_with("$code |")
+        }
+    }
+}
+
+test "markdown, json and query output" {
+    provide { std.tasks.PoolTasks } {
+        assert cli_run("enum E { A }", "enum E { A B }", ["schema", "old.graphql", "new.graphql", "-f", "markdown"]).contains("| ⚠ | `E.B` |")
+        let json = cli_run("type Q { a: Int }", "type Q { a: Int! }", ["schema", "old.graphql", "new.graphql", "-f", "json"])
+        assert json.contains("\"safe\": 1")
+        assert json.contains("\"kind\": \"FieldTypeChanged\"")
+        assert json.contains("\"message\": \"Field 'Q.a' changed type from 'Int' to 'Int!'\"")
+        assert cli_run("query Q { a b }", "query Q { a }", ["query", "old.graphql", "new.graphql"]).contains("Removed field 'b'")
+    }
+}
+
+test "errors exit 2" {
+    provide { std.tasks.PoolTasks } {
+        assert cli_run("type Q { a: Int }", "type Q {\n  a Int\n}", ["schema", "old.graphql", "new.graphql"])
+            == "2 |  | new.graphql:2:5: Expected ':', found 'Int'\n"
+        for args in [
+            "schema old.graphql",
+            "schema old.graphql new.graphql --format xml",
+            "schema old.graphql new.graphql --bogus",
+            "frobnicate",
+            "schema - -",
+            "schema missing.graphql new.graphql",
+        ] {
+            assert cli_run("scalar A", "scalar A", args.split(" ")).starts_with("2 |  | graphdiff: ")
+        }
+    }
+}
+
+test "strict mode reports errors inside identical definitions" {
+    provide { std.tasks.PoolTasks } {
+        // 두 문서에 똑같이 든 정의 본문 안의 오류(필드 타입 빠짐)는 기본 모드에서는 건너뛰고, --strict 는 알립니다.
+        let old = "type A { a }\ntype B { b: Int }"
+        let new = "type A { a }\ntype B { b: String }"
+        assert cli_run(old, new, ["schema", "old.graphql", "new.graphql"]).starts_with("1 | Breaking changes (1)\n  ✖ Field 'B.b' changed type")
+        assert cli_run(old, new, ["schema", "old.graphql", "new.graphql", "--strict"]).contains("Expected ':'")
+    }
+}

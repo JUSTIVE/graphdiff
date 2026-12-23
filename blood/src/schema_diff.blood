@@ -1,0 +1,384 @@
+namespace graphdiff
+
+// 두 SDL 문서를 비교합니다. 두 문서는 같은 Interner 로 파싱해야 합니다.
+//
+// 이름이 모두 id 이므로 타입 찾기는 id 로 바로 가는 배열 하나, 멤버·인자·참조 비교는
+// id 순 정렬 배열의 merge-join 입니다. 타입 수 T, 멤버 수 M 에 대해 O(T + M) 입니다.
+
+@derive(Copy, Eq)
+priv enum Role { Field, InputField, Argument, EnumValue }
+
+priv fn Role.title(r: Role) -> str {
+    match r {
+        .Field => "Field",
+        .InputField => "Input field",
+        .Argument => "Argument",
+        .EnumValue => "Enum value",
+    }
+}
+
+priv fn Role.word(r: Role) -> str {
+    match r {
+        .Field => "field",
+        .InputField => "input field",
+        .Argument => "argument",
+        .EnumValue => "enum value",
+    }
+}
+
+priv fn type_label(k: u8) -> str {
+    if k == K_SCALAR { return "scalar" }
+    if k == K_OBJECT { return "object type" }
+    if k == K_INTERFACE { return "interface" }
+    if k == K_UNION { return "union" }
+    if k == K_ENUM { return "enum" }
+    "input object"
+}
+
+@derive(Copy)
+priv struct Pair {
+    old: view SchemaDoc
+    new: view SchemaDoc
+    it: view Interner
+}
+
+priv fn show_default(mut r: Report, it: Interner, id: u32) {
+    if id == NONE { r.say("(none)") } else { r.raw(it.text(id)) }
+}
+
+/// 필드·입력 필드·인자·enum 값에 공통인 비교입니다.
+priv fn diff_common(mut r: Report, role: Role, a: Member, b: Member) {
+    if a.desc != b.desc {
+        r.open(.DescriptionChanged, SAFE)
+        r.say("Description of ")
+        r.say(role.word())
+        r.say(" '")
+        r.here()
+        r.say("' changed")
+    }
+    if !a.deprecated && b.deprecated {
+        r.open(.DeprecationAdded, SAFE)
+        r.say(role.title())
+        r.say(" '")
+        r.here()
+        r.say("' was deprecated")
+    } else if a.deprecated && !b.deprecated {
+        r.open(.DeprecationRemoved, SAFE)
+        r.say(role.title())
+        r.say(" '")
+        r.here()
+        r.say("' is no longer deprecated")
+    } else if a.reason != b.reason {
+        r.open(.DeprecationReasonChanged, SAFE)
+        r.say("Deprecation reason of '")
+        r.here()
+        r.say("' changed")
+    }
+    if a.dirs != b.dirs {
+        r.open(.DirectiveUsageChanged, DANGEROUS)
+        r.say("Directives on '")
+        r.here()
+        r.say("' changed")
+    }
+}
+
+priv fn member_removed(mut r: Report, role: Role, m: Member) {
+    let kind: ChangeKind = match role {
+        .Field => .FieldRemoved,
+        .InputField => .InputFieldRemoved,
+        .Argument => .ArgumentRemoved,
+        .EnumValue => .EnumValueRemoved,
+    }
+    r.open(kind, BREAKING)
+    r.say(role.title())
+    r.say(" '")
+    r.here()
+    r.say(if m.deprecated { "' was removed (it was deprecated)" } else { "' was removed" })
+}
+
+priv fn member_added(mut r: Report, it: Interner, role: Role, m: Member) {
+    if role is .EnumValue {
+        r.open(.EnumValueAdded, DANGEROUS)
+        r.say("Enum value '")
+        r.here()
+        r.say("' was added; clients that switch over all values may not handle it")
+        return
+    }
+    if role is .Field {
+        r.open(.FieldAdded, SAFE)
+        r.say("Field '")
+    } else {
+        let required = type_required(m.ty) && m.default == NONE
+        r.open(if role is .Argument { .ArgumentAdded } else { .InputFieldAdded }, if required { BREAKING } else { SAFE })
+        r.say(if required { "Required " } else { "Optional " })
+        r.say(role.word())
+        r.say(" '")
+    }
+    r.here()
+    r.say(": ")
+    r.ty(it, m.ty)
+    r.say("' was added")
+}
+
+priv fn member_changed(mut r: Report, p: Pair, role: Role, a: Member, b: Member) {
+    if a.ty != b.ty {
+        let kind: ChangeKind = match role {
+            .Argument => .ArgumentTypeChanged,
+            .InputField => .InputFieldTypeChanged,
+            _ => .FieldTypeChanged,
+        }
+        let safe = if role is .Field { safe_output(a.ty, b.ty) } else { safe_input(a.ty, b.ty) }
+        r.open(kind, if safe { SAFE } else { BREAKING })
+        r.say(role.title())
+        r.say(" '")
+        r.here()
+        r.say("' changed type from '")
+        r.ty(p.it, a.ty)
+        r.say("' to '")
+        r.ty(p.it, b.ty)
+        r.say("'")
+    }
+    if a.default != b.default {
+        r.open(.DefaultValueChanged, DANGEROUS)
+        r.say("Default value of '")
+        r.here()
+        r.say("' changed from ")
+        show_default(mut r, p.it, a.default)
+        r.say(" to ")
+        show_default(mut r, p.it, b.default)
+    }
+    if a.args.len > 0 || b.args.len > 0 {
+        diff_members(mut r, p, .Argument, p.old.args, a.args, p.new.args, b.args)
+    }
+    diff_common(mut r, role, a, b)
+}
+
+/// 인자를 뺀 나머지가 모두 같은지 봅니다. 대부분의 멤버가 여기서 끝나므로 경로를 만들지 않습니다.
+@inline(always)
+priv fn same_member(a: Member, b: Member) -> bool {
+    a.ty == b.ty && a.desc == b.desc && a.default == b.default && a.dirs == b.dirs && a.reason == b.reason &&
+        a.deprecated == b.deprecated && a.args.len == 0 && b.args.len == 0
+}
+
+priv fn diff_members(mut r: Report, p: Pair, role: Role, xs: [Member], sx: Span32, ys: [Member], sy: Span32) {
+    let i = sx.from()
+    let j = sy.from()
+    let xe = sx.to()
+    let ye = sy.to()
+    while i < xe || j < ye {
+        if j >= ye || (i < xe && xs[i].name < ys[j].name) {
+            let mark = r.enter("", p.it.text(xs[i].name))
+            member_removed(mut r, role, xs[i])
+            r.leave(mark)
+            i += 1
+        } else if i >= xe || xs[i].name > ys[j].name {
+            let mark = r.enter("", p.it.text(ys[j].name))
+            member_added(mut r, p.it, role, ys[j])
+            r.leave(mark)
+            j += 1
+        } else {
+            if !same_member(xs[i], ys[j]) {
+                let mark = r.enter("", p.it.text(xs[i].name))
+                member_changed(mut r, p, role, xs[i], ys[j])
+                r.leave(mark)
+            }
+            i += 1
+            j += 1
+        }
+    }
+}
+
+/// 참조(구현한 인터페이스, 유니온 멤버)를 비교합니다.
+priv fn diff_refs(mut r: Report, p: Pair, is_union: bool, a: Span32, b: Span32) {
+    let i = a.from()
+    let j = b.from()
+    while i < a.to() || j < b.to() {
+        if j >= b.to() || (i < a.to() && p.old.refs[i] < p.new.refs[j]) {
+            let name = p.it.text(p.old.refs[i])
+            if is_union {
+                r.open(.UnionMemberRemoved, BREAKING)
+                r.say("Member '")
+                r.raw(name)
+                r.say("' was removed from union '")
+                r.here()
+            } else {
+                r.open(.InterfaceRemoved, BREAKING)
+                r.say("'")
+                r.here()
+                r.say("' no longer implements interface '")
+                r.raw(name)
+            }
+            r.say("'")
+            i += 1
+        } else if i >= a.to() || p.old.refs[i] > p.new.refs[j] {
+            let name = p.it.text(p.new.refs[j])
+            if is_union {
+                r.open(.UnionMemberAdded, DANGEROUS)
+                r.say("Member '")
+                r.raw(name)
+                r.say("' was added to union '")
+                r.here()
+            } else {
+                r.open(.InterfaceAdded, DANGEROUS)
+                r.say("'")
+                r.here()
+                r.say("' now implements interface '")
+                r.raw(name)
+            }
+            r.say("'")
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+}
+
+priv fn diff_type(mut r: Report, p: Pair, a: TypeDef, b: TypeDef) {
+    if a.kind != b.kind {
+        r.open(.TypeKindChanged, BREAKING)
+        r.say("'")
+        r.here()
+        r.say("' changed from ")
+        r.say(type_label(a.kind))
+        r.say(" to ")
+        r.say(type_label(b.kind))
+        return
+    }
+    if a.desc != b.desc {
+        r.open(.DescriptionChanged, SAFE)
+        r.say("Description of type '")
+        r.here()
+        r.say("' changed")
+    }
+    if a.dirs != b.dirs {
+        r.open(.DirectiveUsageChanged, DANGEROUS)
+        r.say("Directives on type '")
+        r.here()
+        r.say("' changed")
+    }
+    let role: Role = if a.kind == K_ENUM { .EnumValue } else if a.kind == K_INPUT { .InputField } else { .Field }
+    diff_members(mut r, p, role, p.old.members, a.members, p.new.members, b.members)
+    diff_refs(mut r, p, a.kind == K_UNION, a.refs, b.refs)
+}
+
+priv fn diff_directive(mut r: Report, p: Pair, a: DirectiveDef, b: DirectiveDef) {
+    if a.desc != b.desc {
+        r.open(.DescriptionChanged, SAFE)
+        r.say("Description of directive '")
+        r.here()
+        r.say("' changed")
+    }
+    for bit in 0..LOCATIONS {
+        let was = (a.locations >> bit) & 1
+        let now = (b.locations >> bit) & 1
+        if was == now { continue }
+        let gone = was == 1
+        r.open(if gone { .DirectiveLocationRemoved } else { .DirectiveLocationAdded }, if gone { BREAKING } else { SAFE })
+        r.say("Location '")
+        r.raw(p.it.text(KW_LOCATION + bit))
+        r.say(if gone { "' was removed from directive '" } else { "' was added to directive '" })
+        r.here()
+        r.say("'")
+    }
+    if a.repeatable != b.repeatable {
+        r.open(.DirectiveRepeatableChanged, if a.repeatable { BREAKING } else { SAFE })
+        r.say("Directive '")
+        r.here()
+        r.say(if a.repeatable { "' is no longer repeatable" } else { "' is now repeatable" })
+    }
+    diff_members(mut r, p, .Argument, p.old.args, a.args, p.new.args, b.args)
+}
+
+priv fn diff_root(mut r: Report, it: Interner, label: str, a: u32, b: u32) {
+    if a == b { return }
+    r.at("schema.", label)
+    r.open(.RootTypeChanged, if a == NONE { SAFE } else { BREAKING })
+    r.say("Root ")
+    r.say(label)
+    if a == NONE || b == NONE {
+        r.say(" type '")
+        r.raw(it.text(if a == NONE { b } else { a }))
+        r.say(if a == NONE { "' was added" } else { "' was removed" })
+        return
+    }
+    r.say(" type changed from '")
+    r.raw(it.text(a))
+    r.say("' to '")
+    r.raw(it.text(b))
+    r.say("'")
+}
+
+/// 이름 id → 타입 번호 + 1. 0 이면 없습니다. 해시 없이 배열 한 번 읽기로 찾습니다.
+priv fn index_types(doc: SchemaDoc, ids: u64) -> Vec<u32> {
+    let at: Vec<u32> = Vec.filled(ids, 0)
+    for i in 0..doc.types.len() { at[doc.types[i].name.to_u64()] = (i + 1).to_u32() }
+    at
+}
+
+priv fn index_directives(doc: SchemaDoc, ids: u64) -> Vec<u32> {
+    let at: Vec<u32> = Vec.filled(ids, 0)
+    for i in 0..doc.dirs.len() { at[doc.dirs[i].name.to_u64()] = (i + 1).to_u32() }
+    at
+}
+
+pub fn diff_schema_docs(old: SchemaDoc, new: SchemaDoc, it: Interner) -> Report {
+    let r = Report.new()
+    let p = Pair { old, new, it }
+    let ids = it.count()
+    let old_at = index_types(old, ids)
+    let new_at = index_types(new, ids)
+    for a in old.types {
+        r.at("", it.text(a.name))
+        let b = new_at[a.name.to_u64()]
+        if b == 0 {
+            r.open(.TypeRemoved, BREAKING)
+            r.say("Type '")
+            r.here()
+            r.say("' was removed")
+        } else {
+            diff_type(mut r, p, a, new.types[b.to_u64() - 1])
+        }
+    }
+    for b in new.types {
+        if old_at[b.name.to_u64()] == 0 {
+            r.at("", it.text(b.name))
+            r.open(.TypeAdded, SAFE)
+            r.say("Type '")
+            r.here()
+            r.say("' (")
+            r.say(type_label(b.kind))
+            r.say(") was added")
+        }
+    }
+    if old.dirs.len() > 0 || new.dirs.len() > 0 {
+        let old_dirs = index_directives(old, ids)
+        let new_dirs = index_directives(new, ids)
+        for a in old.dirs {
+            r.at("@", it.text(a.name))
+            let b = new_dirs[a.name.to_u64()]
+            if b == 0 {
+                r.open(.DirectiveRemoved, BREAKING)
+                r.say("Directive '")
+                r.here()
+                r.say("' was removed")
+            } else {
+                diff_directive(mut r, p, a, new.dirs[b.to_u64() - 1])
+            }
+        }
+        for b in new.dirs {
+            if old_dirs[b.name.to_u64()] == 0 {
+                r.at("@", it.text(b.name))
+                r.open(.DirectiveAdded, SAFE)
+                r.say("Directive '")
+                r.here()
+                r.say("' was added")
+            }
+        }
+    }
+    diff_root(mut r, it, "query", old.roots[0], new.roots[0])
+    diff_root(mut r, it, "mutation", old.roots[1], new.roots[1])
+    diff_root(mut r, it, "subscription", old.roots[2], new.roots[2])
+    r.finish()
+    r
+}

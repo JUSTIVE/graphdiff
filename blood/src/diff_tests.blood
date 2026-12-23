@@ -1,0 +1,253 @@
+namespace graphdiff
+
+priv fn severity_name(s: u8) -> str { if s == BREAKING { "breaking" } else if s == DANGEROUS { "dangerous" } else { "safe" } }
+
+/// 변경마다 `종류 심각도 경로 | 메시지` 한 줄씩, 또는 오류 메시지 한 줄입니다.
+priv fn render(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in r.changes {
+        out.push_str("${c.kind} ${severity_name(c.severity)} ")
+        out.push_bytes(r.path_of(c))
+        out.push_str(" | ")
+        out.push_bytes(r.message_of(c))
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strict<G: Grammar>(a: str, b: str) -> str {
+    try { render(diff_strict<G>(bytes_source(a, "old"), bytes_source(b, "new"))?) } catch {
+        SyntaxError { message } => "error $message"
+    }
+}
+
+priv fn incremental<G: Grammar>(a: str, b: str, t: Tuning) -> str needs { std.tasks.Tasks } {
+    try { render(diff_incremental<G>(bytes_source(a, "old"), bytes_source(b, "new"), t)?) } catch {
+        SyntaxError { message } => "error $message"
+    }
+}
+
+/// 증분 diff 의 갈림길마다 하나씩: 기본, 모두 순차, 그리고 아주 작은 조각 + 항상 병렬 + 항상 동시 파싱(remap)입니다.
+/// 작은 조각은 경계를 블록 문자열·정의 가운데에 자주 떨어뜨려 추측 실패 → 순차 경로도 함께 봅니다.
+const NEVER_PARALLEL: u64 = 1_000_000_000
+priv fn variants() -> Vec<Tuning> {
+    let seq = Tuning { chunk: NEVER_PARALLEL, parallel_bytes: NEVER_PARALLEL, parallel_tokens: NEVER_PARALLEL, headers: false, max_changed: 0 }
+    let par = Tuning { chunk: 48, parallel_bytes: 0, parallel_tokens: 0, headers: false, max_changed: 0 }
+    [
+        Tuning {},
+        seq,
+        par,
+        Tuning { max_changed: 100, ..seq },
+        Tuning { max_changed: 100, ..par },
+        Tuning { max_changed: 1, ..par },
+        Tuning { headers: true, ..seq },
+        Tuning { headers: true, ..par },
+        Tuning { headers: true, max_changed: 1, ..par },
+        Tuning { headers: true, max_changed: 100, ..par },
+    ]
+}
+
+/// 모든 갈림길이 전체 diff 와 같은 변경(또는 같은 오류)을 내는지 보고 그 결과를 돌려줍니다.
+///
+/// 머리 모드는 두 문서에서 바이트가 같은 정의의 본문을 검사하지 않습니다. 그래서 두 문서가 모두 틀렸을 때만
+/// 전체 diff 와 다른 결과를 허용합니다.
+priv fn agree<G: Grammar>(a: str, b: str) -> str needs { std.tasks.Tasks } {
+    let full = strict<G>(a, b)
+    let relaxed = strict<G>(a, a).starts_with("error") && strict<G>(b, b).starts_with("error")
+    for t in variants() {
+        let got = incremental<G>(a, b, t)
+        if !(got == full || (t.headers && relaxed)) { flunk("variant headers=${t.headers} chunk=${t.chunk} max=${t.max_changed}\n--- old\n$a\n--- new\n$b\n--- full\n$full--- incremental\n$got") }
+    }
+    full
+}
+
+/// 변경의 종류·심각도·경로가 차례대로 want 와 같은지 봅니다.
+priv fn expect<G: Grammar>(a: str, b: str, want: [str]) needs { std.tasks.Tasks } {
+    let got = agree<G>(a, b)
+    let n: u64 = 0
+    for line in got.lines() {
+        if !(n < want.len() && line.starts_with("ChangeKind.${want[n]} | ")) { flunk("unexpected change: $line") }
+        n += 1
+    }
+    if !(n == want.len()) { flunk("missing changes in:\n$got") }
+}
+
+test "schema changes" {
+    provide { std.tasks.PoolTasks } {
+        expect<SchemaDoc>("type Query { a(x: Int = 1): [String!]! @deprecated } enum E { A B } union U = Query", "type Query { a(x: Int = 1): [String!]! @deprecated } enum E { A B } union U = Query", [])
+        expect<SchemaDoc>("type Query { b: Int, a(y: Int, x: Int = 1): String }\nenum E { A B }", "# comment\nenum E {\n  A\n  B\n}\ntype Query {\n  a(x: Int = 1 y: Int): String\n  b: Int\n}", [])
+        expect<SchemaDoc>("type A { a: Int }", "type A { a: Int } type B { b: Int }", ["TypeAdded safe B"])
+        expect<SchemaDoc>("type A { a: Int } type B { b: Int }", "type A { a: Int }", ["TypeRemoved breaking B"])
+        expect<SchemaDoc>("type A { a: Int }", "input A { a: Int }", ["TypeKindChanged breaking A"])
+        expect<SchemaDoc>("type T { f: String }", "type T { f: String! }", ["FieldTypeChanged safe T.f"])
+        expect<SchemaDoc>("type T { f: String! }", "type T { f: String }", ["FieldTypeChanged breaking T.f"])
+        expect<SchemaDoc>("type T { f: [String] }", "type T { f: [String!]! }", ["FieldTypeChanged safe T.f"])
+        expect<SchemaDoc>("type T { f: [String!] }", "type T { f: [String] }", ["FieldTypeChanged breaking T.f"])
+        expect<SchemaDoc>("type T { f: String }", "type T { f: [String] }", ["FieldTypeChanged breaking T.f"])
+        expect<SchemaDoc>("type T { f: String }", "type T { f: Int }", ["FieldTypeChanged breaking T.f"])
+        expect<SchemaDoc>("type T { f(x: String): Int }", "type T { f(x: String!): Int }", ["ArgumentTypeChanged breaking T.f.x"])
+        expect<SchemaDoc>("input I { x: String }", "input I { x: String! }", ["InputFieldTypeChanged breaking I.x"])
+        expect<SchemaDoc>("type T { f(x: String!): Int }", "type T { f(x: String): Int }", ["ArgumentTypeChanged safe T.f.x"])
+        expect<SchemaDoc>("input I { x: String! }", "input I { x: String }", ["InputFieldTypeChanged safe I.x"])
+        expect<SchemaDoc>("type T { f(x: [String!]!): Int }", "type T { f(x: [String]): Int }", ["ArgumentTypeChanged safe T.f.x"])
+        expect<SchemaDoc>("input I { x: [String!]! }", "input I { x: [String] }", ["InputFieldTypeChanged safe I.x"])
+        expect<SchemaDoc>("type T { f(x: [String]): Int }", "type T { f(x: [String!]): Int }", ["ArgumentTypeChanged breaking T.f.x"])
+        expect<SchemaDoc>("input I { x: [String] }", "input I { x: [String!] }", ["InputFieldTypeChanged breaking I.x"])
+        expect<SchemaDoc>("type T { f: Int }", "type T { f(x: Int!): Int }", ["ArgumentAdded breaking T.f.x"])
+        expect<SchemaDoc>("type T { f: Int }", "type T { f(x: Int! = 1): Int }", ["ArgumentAdded safe T.f.x"])
+        expect<SchemaDoc>("type T { f: Int }", "type T { f(x: Int): Int }", ["ArgumentAdded safe T.f.x"])
+        expect<SchemaDoc>("input I { a: Int }", "input I { a: Int b: Int! }", ["InputFieldAdded breaking I.b"])
+        expect<SchemaDoc>("input I { a: Int }", "input I { a: Int b: Int }", ["InputFieldAdded safe I.b"])
+        expect<SchemaDoc>("enum E { A B }", "enum E { A B C }", ["EnumValueAdded dangerous E.C"])
+        expect<SchemaDoc>("enum E { A B }", "enum E { A }", ["EnumValueRemoved breaking E.B"])
+        expect<SchemaDoc>("type A { a: Int } type B { b: Int } union U = A", "type A { a: Int } type B { b: Int } union U = A | B", ["UnionMemberAdded dangerous U"])
+        expect<SchemaDoc>("type A { a: Int } type B { b: Int } union U = A | B", "type A { a: Int } type B { b: Int } union U = B", ["UnionMemberRemoved breaking U"])
+        expect<SchemaDoc>("interface I { id: ID } interface J { id: ID } type T implements I { id: ID }", "interface I { id: ID } interface J { id: ID } type T implements I & J { id: ID }", ["InterfaceAdded dangerous T"])
+        expect<SchemaDoc>("interface I { id: ID } interface J { id: ID } type T implements I & J { id: ID }", "interface I { id: ID } interface J { id: ID } type T implements J { id: ID }", ["InterfaceRemoved breaking T"])
+        expect<SchemaDoc>("type T { f: Int }", "type T { f: Int @deprecated }", ["DeprecationAdded safe T.f"])
+        expect<SchemaDoc>("type T { f: Int @deprecated }", "type T { f: Int }", ["DeprecationRemoved safe T.f"])
+        expect<SchemaDoc>("type T { f: Int @deprecated(reason: \"a\") }", "type T { f: Int @deprecated(reason: \"b\") }", ["DeprecationReasonChanged safe T.f"])
+        expect<SchemaDoc>("type T { \"a\" f: Int }", "type T { \"b\" f: Int }", ["DescriptionChanged safe T.f"])
+        expect<SchemaDoc>("\"a\" type T { f: Int }", "\"b\" type T { f: Int }", ["DescriptionChanged safe T"])
+        expect<SchemaDoc>("type T { f(x: Int = 1): Int }", "type T { f(x: Int = 2): Int }", ["DefaultValueChanged dangerous T.f.x"])
+        expect<SchemaDoc>("type T { f: Int }", "type T { f: Int @cost(weight: 2) }", ["DirectiveUsageChanged dangerous T.f"])
+        expect<SchemaDoc>("\"\"\"\n    Hello\n      world\n    \"\"\"\ntype T { f: Int }", "\"\"\"\nHello\n  world\n\"\"\"\ntype T { f: Int }", [])
+        expect<SchemaDoc>("scalar S", "scalar S directive @a on FIELD", ["DirectiveAdded safe @a"])
+        expect<SchemaDoc>("scalar S directive @a on FIELD", "scalar S", ["DirectiveRemoved breaking @a"])
+        expect<SchemaDoc>("directive @a(x: Int) on FIELD | QUERY", "directive @a(x: Int, y: Int!) repeatable on FIELD | MUTATION", ["DirectiveLocationAdded safe @a", "DirectiveLocationRemoved breaking @a", "DirectiveRepeatableChanged safe @a", "ArgumentAdded breaking @a.y"])
+        expect<SchemaDoc>("type Query { a: Int } type Q2 { a: Int }", "schema { query: Q2 } type Query { a: Int } type Q2 { a: Int }", ["RootTypeChanged breaking schema.query"])
+        expect<SchemaDoc>("type T { a: Int b: Int }", "type T { a: Int } extend type T { b: Int }", [])
+        expect<SchemaDoc>("type T { a: Int } extend type T { b: Int } extend type T { c: Int }", "type T { c: Int a: Int b: Int }", [])
+    }
+}
+
+test "query changes" {
+    provide { std.tasks.PoolTasks } {
+        expect<QueryDoc>("query Q($$a: Int = 1) { x(a: $$a) { y ...F ... on T { z } } } fragment F on T { w }", "query Q($$a: Int = 1) { x(a: $$a) { y ...F ... on T { z } } } fragment F on T { w }", [])
+        expect<QueryDoc>("query Q { a b { c d } }", "query Q {\n  b { d, c }\n  a\n}", [])
+        expect<QueryDoc>("query Q { a { b c } }", "query Q { a { b d } }", ["SelectionRemoved breaking Q.a.c", "SelectionAdded safe Q.a.d"])
+        expect<QueryDoc>("query Q { x: a }", "query Q { x: b }", ["SelectionFieldChanged breaking Q.x"])
+        expect<QueryDoc>("query Q { a(first: 10) { b } }", "query Q { a(first: 20) { b } }", ["SelectionArgumentsChanged dangerous Q.a"])
+        expect<QueryDoc>("query Q($$a: Int, $$b: Int!) { x }", "query Q($$a: Int!, $$c: String!, $$d: Int) { x }", ["VariableTypeChanged breaking Q.$$a", "VariableRemoved dangerous Q.$$b", "VariableAdded breaking Q.$$c", "VariableAdded safe Q.$$d"])
+        expect<QueryDoc>("query A { x } mutation B { y } fragment F on T { a } fragment G on T { a }", "query A { x } query B { y } query C { z } fragment F on U { a }", ["OperationKindChanged breaking B", "OperationAdded safe C", "FragmentTypeConditionChanged breaking fragment F", "FragmentRemoved breaking fragment G"])
+        expect<QueryDoc>("query Q { a { ...F ... on T { x } } }", "query Q { a { ...G ... on T { x y } } }", ["SelectionAdded safe Q.a.... on T.y", "SelectionRemoved breaking Q.a....F", "SelectionAdded safe Q.a....G"])
+        expect<QueryDoc>("{ a }", "{ a b }", ["SelectionAdded safe (anonymous query).b"])
+        expect<QueryDoc>("{ a }\n{ b }", "{ a }\n{ b c }", ["SelectionAdded safe (anonymous query #2).c"])
+    }
+}
+
+test "extensions, schema definitions and root types" {
+    let cases = [
+        ("type Query { a: Int }", "type Query { a: Int } extend type Query { b: Int }"),
+        ("type Query { a: Int } extend type Query { b: Int }", "type Query { a: Int } extend type Query { b: String }"),
+        ("type Q { a: Int } type Query { a: Int }", "schema { query: Q } type Q { a: Int } type Query { a: Int }"),
+        ("schema { query: Q } type Q { a: Int }", "schema { query: Q } extend schema { mutation: Q } type Q { a: Int }"),
+        ("type Query { a: Int }", "type Query { a: Int } type Mutation { a: Int }"),
+        ("type Query { a: Int } type Mutation { a: Int }", "type Mutation { a: Int }"),
+        ("directive @a on FIELD type Query { a: Int }", "directive @a on FIELD | QUERY type Query { a: Int }"),
+        ("directive @a on FIELD", "type a { a: Int } directive @a on FIELD"),
+        ("scalar A", "type A { a: Int }"),
+        ("\"d\" type A { a: Int }", "\"\"\"\n  d\n\"\"\"\ntype A { a: Int }"),
+        ("type A { a: Int }", "type A {\n  a: Int\n}"),
+        ("type A { a: Int }", "type A { a: Int } # comment"),
+        ("type A { a: Int } type A { a: Int }", "type A { a: Int } type A { a: Int }"),
+        ("type A { a: Int } extend input A { b: Int }", "type A { a: Int } extend input A { b: Int }"),
+        ("type A { a: Int }", "type A { a Int }"),
+        ("type A { a: Int }", "query { a }"),
+        ("directive @a on NOWHERE", "directive @a on NOWHERE"),
+    ]
+    provide { std.tasks.PoolTasks } {
+        for (a, b) in cases {
+            assert agree<SchemaDoc>(a, b) == strict<SchemaDoc>(a, b)
+            assert agree<SchemaDoc>(b, a) == strict<SchemaDoc>(b, a)
+        }
+    }
+}
+
+test "query edge cases" {
+    let cases = [
+        ("{ a }\n{ b }", "{ a }\n{ b c }"),
+        ("{ a }\n{ b }", "{ x }\n{ a }\n{ b }"),
+        ("{ a }\nquery Q { b }", "query Q { b }\n{ a }"),
+        ("query { a }", "mutation { a }"),
+        ("query Q { a }", "mutation Q { a }"),
+        ("query Q { a }\nquery Q { a }", "query Q { a }\nquery Q { a }"),
+        ("fragment F on T { a }\nfragment F on T { a }", "fragment F on T { a }\nfragment F on T { a }"),
+        ("query Q { a }", "query Q { a"),
+        ("query Q { a }", "query Q { }"),
+        ("query Q { a }", "type T { a: Int }"),
+        ("query Q($$a: Int) { a(x: $$a) }", "query Q($$a: Int!) { a(x: $$a) }"),
+        ("query F { a }\nfragment F on T { a }", "query F { a }\nfragment F on U { a }"),
+        ("query Q { ...F }\nfragment F on T { a }", "query Q { ...F }\nfragment F on T { a b }"),
+        ("query Q { a }\n\"desc\"", "query Q { a }"),
+        ("query Q { x: a y: b }", "query Q { x: b y: b }"),
+        ("query Q { x: a(n: 1) }", "query Q { x: a(n: 2) }"),
+    ]
+    provide { std.tasks.PoolTasks } {
+        for (a, b) in cases {
+            assert agree<QueryDoc>(a, b) == strict<QueryDoc>(a, b)
+            assert agree<QueryDoc>(b, a) == strict<QueryDoc>(b, a)
+        }
+    }
+}
+
+test "syntax errors" {
+    provide { std.tasks.PoolTasks } {
+        assert strict<SchemaDoc>("type A { a: Int } type A { b: Int }", "").contains("Duplicate type")
+        assert strict<SchemaDoc>("type A { a: Int a: String }", "").contains("Duplicate member")
+        assert strict<SchemaDoc>("type A { a: Int } extend input A { b: Int }", "").contains("already defined")
+        assert strict<SchemaDoc>("query { a }", "").contains("Executable definitions")
+        assert strict<SchemaDoc>("type A { a: [[[[[[[[[[[[[[[[Int]]]]]]]]]]]]]]]] }", "").contains("too deep")
+        assert strict<SchemaDoc>("directive @a on NOWHERE", "").contains("Unknown directive location")
+        assert strict<SchemaDoc>("type A { a Int }", "").contains("Expected ':'")
+        assert strict<SchemaDoc>("type A { a: Int", "").contains("Unterminated")
+        assert strict<QueryDoc>("type A { a: Int }", "").contains("Type system definitions")
+        assert strict<QueryDoc>("query { }", "").contains("cannot be empty")
+        assert strict<QueryDoc>("query Q { a } query Q { b }", "").contains("Duplicate operation")
+        assert strict<QueryDoc>("fragment F { a }", "").contains("Expected 'on'")
+        assert agree<SchemaDoc>("type Q { a: Int }", "type Q {\n  a Int\n}") == "error new:2:5: Expected ':', found 'Int'"
+    }
+}
+
+test "messages" {
+    assert strict<SchemaDoc>("type T { a: Int b: Int @deprecated }", "type T { a: Int }")
+        == "ChangeKind.FieldRemoved breaking T.b | Field 'T.b' was removed (it was deprecated)\n"
+    assert strict<SchemaDoc>("type T { f(x: [Int!] = [1]): Int }", "type T { f(x: [[Int]!] = [2, 3]): Int }")
+        == "ChangeKind.ArgumentTypeChanged breaking T.f.x | Argument 'T.f.x' changed type from '[Int!]' to '[[Int]!]'\nChangeKind.DefaultValueChanged dangerous T.f.x | Default value of 'T.f.x' changed from [1] to [2 3]\n"
+}
+
+test "type references round trip through bit packing" {
+    for text in ["String", "String!", "[String]", "[String!]!", "[[Int!]]!", "[[[ID]!]]"] {
+        let it = Interner.new()
+        let doc = parse_whole<SchemaDoc>(mut it, bytes_source("type T { f: $text }", "t"))?
+        let out = std.bytes.Bytes.new()
+        push_type(mut out, it, doc.members[0].ty)
+        assert std.text.from_utf8_lossy(out) == text
+    }
+}
+
+test "default values are normalized" {
+    let it = Interner.new()
+    let src = bytes_source("type T { a(x: In = {a: 1, b: [1, 2]}): Int b(x: In = { a:1 b:[1 2] }): Int }", "t")
+    let doc = parse_whole<SchemaDoc>(mut it, src)?
+    assert doc.args[0].default == doc.args[1].default
+    assert std.text.from_utf8_lossy(it.text(doc.args[0].default)) == "{a:1 b:[1 2]}"
+}
+
+test "padded interning agrees with plain interning" {
+    let r = std.rand.seeded(99)
+    let alphabet: [u8] = "abcXYZ_019"
+    for _i in 0..2000 {
+        let it = Interner.new()
+        for _k in 0..20 {
+            let b = std.bytes.Bytes.new()
+            for _j in 0..r.below(40) { b.push_byte(alphabet[r.below(alphabet.len())]) }
+            let src = bytes_source(b, "t")
+            let padded = src.bytes.view_of()
+            let plain = r.below(2) == 0
+            let id = if plain { it.intern(b, 0, b.len()) } else { it.intern_padded(padded, 0, src.len) }
+            assert id == it.intern_padded(padded, 0, src.len) && id == it.intern(b, 0, b.len())
+            assert std.bytes.eq(it.text(id), b)
+        }
+    }
+}

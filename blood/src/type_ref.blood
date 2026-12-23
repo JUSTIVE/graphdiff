@@ -1,0 +1,46 @@
+namespace graphdiff
+
+// 타입 참조(`[[String!]]!` 같은 것)를 u64 하나에 담습니다.
+//
+//   63        52 51                 36 35    32 31                          0
+//   +-----------+---------------------+--------+-----------------------------+
+//   |  (unused) | non-null bits (16)  | depth  |     named type id (32)      |
+//   +-----------+---------------------+--------+-----------------------------+
+//
+// depth 는 리스트로 감싼 횟수(0..15)이고, non-null 비트 i 는 바깥에서 i 번째 층이 `!` 인지입니다.
+// 층 0 이 가장 바깥, 층 depth 가 이름 붙은 타입입니다. 이렇게 담으면 호환성 규칙이 비트 연산 한 줄이 됩니다.
+//   - 출력 위치(필드 타입): 모양이 같고 non-null 을 빼지만 않으면 안전
+//   - 입력 위치(인자·입력 필드): 모양이 같고 non-null 을 더하지만 않으면 안전
+
+pub const MAX_LIST_DEPTH: u64 = 15
+const SHAPE: u64 = 0xF_FFFF_FFFF
+
+pub fn type_ref(name: u32, depth: u64, bits: u64) -> u64 { name.to_u64() | (depth << 32) | (bits << 36) }
+
+pub fn type_required(t: u64) -> bool { (t >> 36) & 1 == 1 }
+
+pub fn same_shape(a: u64, b: u64) -> bool { (a & SHAPE) == (b & SHAPE) }
+
+/// 출력 위치에서 old → new 가 클라이언트를 깨뜨리지 않는지 봅니다.
+pub fn safe_output(old: u64, new: u64) -> bool { same_shape(old, new) && ((old & ~new) >> 36) == 0 }
+
+/// 입력 위치에서 old → new 가 호출자를 깨뜨리지 않는지 봅니다.
+pub fn safe_input(old: u64, new: u64) -> bool { same_shape(old, new) && ((new & ~old) >> 36) == 0 }
+
+pub fn remap_type(map: [u32], t: u64) -> u64 {
+    (t & ~0xFFFF_FFFF) | map[t & 0xFFFF_FFFF].to_u64()
+}
+
+pub fn push_type(mut out: std.bytes.Bytes, it: Interner, t: u64) {
+    let depth = (t >> 32) & 0xF
+    let bits = t >> 36
+    for _i in 0..depth { out.push_byte('[') }
+    out.push_bytes(it.text(t.to_u32()))
+    if (bits >> depth) & 1 == 1 { out.push_byte('!') }
+    let level = depth
+    while level > 0 {
+        level -= 1
+        out.push_byte(']')
+        if (bits >> level) & 1 == 1 { out.push_byte('!') }
+    }
+}
