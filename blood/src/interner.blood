@@ -40,33 +40,47 @@ pub fn location_bit(word: [u8]) -> u32 {
     NONE
 }
 
-/// 바이트열의 64비트 해시입니다.
+const K1: u64 = 0xFF51_AFD7_ED55_8CCD
+const K2: u64 = 0xC4CE_B9FE_1A85_EC53
+
+/// 바이트열의 64비트 해시입니다. 16바이트 이하면 short_hash 와 같은 값입니다.
 @overflow(wrap)
 priv fn hash_bytes(b: [u8], start: u64, len: u64) -> u64 {
-    let h: u64 = 0x9E37_79B9_7F4A_7C15 ^ len
+    if len <= 16 {
+        return short_hash(load_part(b, start, std.num.min(len, 8)), load_part(b, start + 8, if len > 8 { len - 8 } else { 0 }), len)
+    }
+    // 곱셈 두 줄기를 나란히 돌려 16바이트씩 섞습니다.
+    let x: u64 = 0x9E37_79B9_7F4A_7C15 ^ len
+    let y: u64 = K2
     let i = start
     let end = start + len
-    while i + 8 <= end {
-        let k = std.bytes.load_u64_le(b, i)
-        h = (h ^ (k * 0xFF51_AFD7_ED55_8CCD)).rotate_left(29) * 0xC4CE_B9FE_1A85_EC53
-        i += 8
+    while i + 16 <= end {
+        x = (x ^ std.bytes.load_u64_le(b, i)).rotate_left(29) * K1
+        y = (y ^ std.bytes.load_u64_le(b, i + 8)).rotate_left(31) * K2
+        i += 16
     }
-    let tail: u64 = 0
-    let sh: u64 = 0
-    while i < end {
-        tail |= b[i].to_u64() << sh
-        sh += 8
-        i += 1
-    }
-    finish_hash(h, tail)
+    // 마지막 16바이트를 겹쳐 읽어 남은 바이트를 한 번에 섞습니다(len > 16 이라 앞을 넘지 않음).
+    x = (x ^ std.bytes.load_u64_le(b, end - 16)).rotate_left(29) * K1
+    y = (y ^ std.bytes.load_u64_le(b, end - 8)).rotate_left(31) * K2
+    let h = (x ^ (x >> 32) ^ y.rotate_left(17)) * K1
+    h ^ (h >> 32)
 }
 
+/// b[start..start+n) (n <= 8) 을 u64 로 읽습니다. 남는 자리는 0 입니다.
+@overflow(wrap)
+priv fn load_part(b: [u8], start: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..n { x |= b[start + i].to_u64() << (8 * i) }
+    x
+}
+
+/// 16바이트 이하 바이트열의 해시. lo·hi 는 앞 8바이트와 다음 8바이트(남는 자리는 0)입니다.
 @inline(always)
 @overflow(wrap)
-priv fn finish_hash(h0: u64, tail: u64) -> u64 {
-    let h = h0 ^ (tail * 0xFF51_AFD7_ED55_8CCD)
-    h = (h ^ (h >> 33)) * 0xFF51_AFD7_ED55_8CCD
-    h ^ (h >> 33)
+priv fn short_hash(lo: u64, hi: u64, len: u64) -> u64 {
+    let h = ((lo ^ len) * K1) ^ (hi * K2).rotate_left(32)
+    h = (h ^ (h >> 32)) * K1
+    h ^ (h >> 32)
 }
 
 /// 0 이 나오지 않는 해시입니다(0 은 "없음" 표시).
@@ -78,21 +92,30 @@ pub fn hash_nonzero(b: [u8], start: u64, len: u64) -> u64 {
 const EMPTY: u64 = 0xFFFF_FFFF_FFFF_FFFF
 const ARENA_PAD: u64 = 16
 
+/// id 하나의 내용입니다. 16바이트 이하면 lo·hi 만으로 비교가 끝나 아레나를 보지 않습니다.
+@derive(Copy)
+priv struct Entry {
+    /// 앞 8바이트와 다음 8바이트(남는 자리는 0). 16바이트가 넘으면 둘 다 0 입니다.
+    lo: u64
+    hi: u64
+    /// 아레나 안의 자리(offset:32 | length:32)입니다.
+    span: u64
+}
+
 /// 이름·정규화한 값을 u32 id 로 바꾸는 열린 주소법 해시 테이블입니다.
 ///
-/// 바이트는 한 아레나에 이어 붙이고, id 마다 (offset:32 | length:32) 를 u64 하나로 담습니다. 테이블 칸은
-/// (해시:32 | id:32) 라 해시가 다른 칸은 아레나를 보지 않고 넘어갑니다.
-/// 두 문서를 비교할 때는 같은 인터너를 써야 id 끼리 비교할 수 있습니다.
+/// 바이트는 한 아레나에 이어 붙입니다. 테이블 칸은 (해시:32 | id:32) 라 해시가 다른 칸은 내용을 보지
+/// 않고 넘어갑니다. 두 문서를 비교할 때는 같은 인터너를 써야 id 끼리 비교할 수 있습니다.
 pub struct Interner {
     priv arena: std.bytes.Bytes
-    priv spans: Vec<u64>
+    priv entries: Vec<Entry>
     priv table: Vec<u64>
 }
 
 pub fn Interner.new() -> Interner {
     let arena = std.bytes.Bytes.with_capacity(16384)
     arena.resize(ARENA_PAD, 0)
-    let it = Interner { arena: move arena, spans: Vec.with_capacity(1024), table: Vec.filled(2048, EMPTY) }
+    let it = Interner { arena: move arena, entries: Vec.with_capacity(1024), table: Vec.filled(2048, EMPTY) }
     for i in 0..KEYWORDS.len() {
         let w = KEYWORDS[i]
         let _ = it.intern(w, 0, w.len())
@@ -100,11 +123,11 @@ pub fn Interner.new() -> Interner {
     it
 }
 
-pub fn Interner.count(it: Interner) -> u64 { it.spans.len() }
+pub fn Interner.count(it: Interner) -> u64 { it.entries.len() }
 
 /// id 의 바이트입니다.
 pub fn Interner.text(it: Interner, id: u32) -> [u8] {
-    let s = it.spans[id.to_u64()]
+    let s = it.entries[id.to_u64()].span
     let off = s & 0xFFFF_FFFF
     it.arena.view_range(off, off + (s >> 32))
 }
@@ -131,8 +154,13 @@ priv fn Interner.add(mut it: Interner, slot: u64, h32: u64, b: [u8], start: u64,
     it.arena.push_bytes(b[start..start + len])
     it.arena.push_u64_le(0)
     it.arena.push_u64_le(0)
-    let id = it.spans.len()
-    it.spans.push(off | (len << 32))
+    let id = it.entries.len()
+    let short = len <= 16
+    it.entries.push(Entry {
+        lo: if short { load_part(b, start, std.num.min(len, 8)) } else { 0 },
+        hi: if len > 8 && short { load_part(b, start + 8, len - 8) } else { 0 },
+        span: off | (len << 32),
+    })
     it.table[slot] = (h32 << 32) | id
     if (id + 1) * 2 > it.table.len() { it.rehash() }
     id.to_u32()
@@ -153,51 +181,46 @@ pub fn Interner.intern(mut it: Interner, b: [u8], start: u64, len: u64) -> u32 {
     }
 }
 
+/// 길이(0..16) → 앞·뒤 8바이트에서 남길 비트입니다.
+@overflow(wrap)
+priv fn byte_masks(skip: u64) -> [u64; 17] {
+    let t: [u64; 17] = [0; 17]
+    for n in 0u64..17 {
+        let have = if n > skip { n - skip } else { 0 }
+        t[n] = if have >= 8 { EMPTY } else { (1 << (8 * have)) - 1 }
+    }
+    t
+}
+const LO_MASK: [u64; 17] = byte_masks(0)
+const HI_MASK: [u64; 17] = byte_masks(8)
+
 /// b 를 [start, start + 16) 까지 읽어도 되는 버퍼(Source 의 패딩)일 때 쓰는 빠른 경로입니다.
 ///
 /// 16바이트 이하 이름은 8바이트 읽기 두 번으로 해시하고 비교합니다. 해시 값은 intern 과 같습니다.
 @overflow(wrap)
 pub fn Interner.intern_padded(mut it: Interner, b: [u8], start: u64, len: u64) -> u32 {
-    if len > 16 || len == 0 { return it.intern(b, start, len) }
-    let lo_mask = if len >= 8 { EMPTY } else { ((1 << (8 * len)) - 1) }
-    let hi_mask = if len >= 16 { EMPTY } else if len > 8 { (1 << (8 * (len - 8))) - 1 } else { 0 }
-    let lo = std.bytes.load_u64_le(b, start) & lo_mask
-    let hi = std.bytes.load_u64_le(b, start + 8) & hi_mask
-    // hash_bytes 를 len <= 16 에 맞게 펼친 것입니다.
-    let h: u64 = 0x9E37_79B9_7F4A_7C15 ^ len
-    let tail = lo
-    if len >= 8 {
-        h = (h ^ (lo * 0xFF51_AFD7_ED55_8CCD)).rotate_left(29) * 0xC4CE_B9FE_1A85_EC53
-        tail = hi
-        if len == 16 {
-            h = (h ^ (hi * 0xFF51_AFD7_ED55_8CCD)).rotate_left(29) * 0xC4CE_B9FE_1A85_EC53
-            tail = 0
-        }
-    }
-    let h32 = finish_hash(h, tail) & 0xFFFF_FFFF
+    if len > 16 { return it.intern(b, start, len) }
+    let lo = std.bytes.load_u64_le(b, start) & LO_MASK[len]
+    let hi = std.bytes.load_u64_le(b, start + 8) & HI_MASK[len]
+    let h32 = short_hash(lo, hi, len) & 0xFFFF_FFFF
     let mask = it.table.len() - 1
     let slot = h32 & mask
     loop {
         let e = it.table[slot]
-        if e == EMPTY { return it.add(slot, h32, b, start, len) }
-        if (e >> 32) == h32 {
-            let s = it.spans[e & 0xFFFF_FFFF]
-            if (s >> 32) == len {
-                let arena = it.arena.view_of()
-                let off = s & 0xFFFF_FFFF
-                let same_lo = (std.bytes.load_u64_le(arena, off) & lo_mask) == lo
-                if same_lo && (std.bytes.load_u64_le(arena, off + 8) & hi_mask) == hi { return e.to_u32() }
-            }
+        if (e >> 32) == h32 && e != EMPTY {
+            let x = it.entries[e & 0xFFFF_FFFF]
+            if x.lo == lo && x.hi == hi && (x.span >> 32) == len { return e.to_u32() }
         }
+        if e == EMPTY { return it.add(slot, h32, b, start, len) }
         slot = (slot + 1) & mask
     }
 }
 
 /// from 의 모든 id 를 이 인터너의 id 로 옮기는 표입니다(같은 바이트면 같은 id).
 pub fn Interner.import(mut it: Interner, from: Interner) -> Vec<u32> {
-    let map: Vec<u32> = Vec.with_capacity(from.spans.len())
+    let map: Vec<u32> = Vec.with_capacity(from.entries.len())
     let arena = from.arena.view_of()
-    for s in from.spans { map.push(it.intern_padded(arena, s & 0xFFFF_FFFF, s >> 32)) }
+    for x in from.entries { map.push(it.intern_padded(arena, x.span & 0xFFFF_FFFF, x.span >> 32)) }
     map
 }
 

@@ -16,9 +16,18 @@ pub struct Cursor {
 pub struct Canon {
     bytes: std.bytes.Bytes
     wordy: bool
+    /// 원본 바이트가 같은 인자 묶음을 다시 정규화하지 않도록 최근 것을 기억합니다. 해시로 자리를 정하고
+    /// 겹치면 덮어씁니다. 원본이 같으면 문법도 정규화 결과도 같습니다. 처음 쓸 때 만듭니다.
+    seen: Vec<SeenArgs>
 }
 
-pub fn Canon.new() -> Canon { Canon { bytes: std.bytes.Bytes.new(), wordy: false } }
+/// 앞에서 본 인자 묶음 `( … )` 의 원본 자리와 id 입니다. len 이 0 이면 빈 칸입니다.
+@derive(Copy)
+priv struct SeenArgs { start: u64, len: u64, id: u32 }
+
+const SEEN_ARGS: u64 = 512
+
+pub fn Canon.new() -> Canon { Canon { bytes: std.bytes.Bytes.new(), wordy: false, seen: [] } }
 
 priv fn Canon.reset(mut w: Canon) {
     w.bytes.clear()
@@ -178,7 +187,8 @@ priv fn Cursor.value_into(mut c: Cursor, mut w: Canon, keep: bool) fails { Synta
         c.take(mut w, keep)
     } else if k == T_DOLLAR {
         c.take(mut w, keep)
-        if c.kind() != T_NAME { fail c.error("Expected variable name") }
+        // 훑기와 파싱의 문구가 다른 것은 F# 판과 같게 맞춘 것입니다.
+        if c.kind() != T_NAME { fail if keep { c.error("Expected variable name") } else { c.expected("name") } }
         c.take(mut w, keep)
     } else if k >= T_NAME && k <= T_BLOCK {
         c.take(mut w, keep)
@@ -215,6 +225,32 @@ priv fn Cursor.arguments_into(mut c: Cursor, mut w: Canon, keep: bool) fails { S
 @inline
 pub fn Cursor.arguments(mut c: Cursor, mut w: Canon, mut it: Interner) -> u32 fails { SyntaxError } {
     if c.kind() != T_PAREN_L { return NONE }
+    c.arguments_seen(mut w, mut it)?
+}
+
+@overflow(wrap)
+priv fn Cursor.arguments_seen(mut c: Cursor, mut w: Canon, mut it: Interner) -> u32 fails { SyntaxError } {
+    // 값 안에는 괄호가 없으므로 처음 나오는 ')' 가 짝입니다. 짝이 없으면 아래에서 원래 오류를 냅니다.
+    let toks = c.toks
+    let close = c.i + 1
+    while close < toks.len() && tok_kind(toks[close]) != T_PAREN_R { close += 1 }
+    if close >= toks.len() { return c.arguments_new(mut w, mut it)? }
+    let b = c.b
+    let start = tok_start(toks[c.i])
+    let len = tok_end(toks[close]) - start
+    if w.seen.len() == 0 { w.seen = Vec.filled(SEEN_ARGS, SeenArgs { start: 0, len: 0, id: NONE }) }
+    let slot = hash_nonzero(b, start, len) & (SEEN_ARGS - 1)
+    let old = w.seen[slot]
+    if old.len == len && std.bytes.eq(b[old.start..old.start + len], b[start..start + len]) {
+        c.i = close + 1
+        return old.id
+    }
+    let id = c.arguments_new(mut w, mut it)?
+    w.seen[slot] = SeenArgs { start, len, id }
+    id
+}
+
+priv fn Cursor.arguments_new(mut c: Cursor, mut w: Canon, mut it: Interner) -> u32 fails { SyntaxError } {
     w.reset()
     c.arguments_into(mut w, true)?
     it.intern(w.bytes.view_of(), 0, w.bytes.len())
@@ -284,9 +320,12 @@ pub fn Cursor.description(mut c: Cursor, mut w: Canon) -> u64 {
     let k = tok_kind(t)
     if k == T_BLOCK {
         c.i += 1
-        w.bytes.clear()
         let b = c.b
-        dedent_into(mut w.bytes, b[tok_start(t) + 3..tok_end(t) - 3])
+        let d = b[tok_start(t) + 3..tok_end(t) - 3]
+        let line = single_line(d)
+        if line.to > line.from { return hash_nonzero(d, line.from, line.to - line.from) }
+        w.bytes.clear()
+        dedent_into(mut w.bytes, d)
         return hash_nonzero(w.bytes.view_of(), 0, w.bytes.len())
     }
     if k == T_STRING {
@@ -306,6 +345,31 @@ priv fn indent_of(d: [u8], start: u64, end: u64) -> u64 {
 /// 줄 하나가 끝나는 자리(end)에서 다음 줄의 시작입니다. CRLF 는 한 번에 넘깁니다.
 priv fn after_line(d: [u8], end: u64) -> u64 {
     if d[end] == '\r' && end + 1 < d.len() && d[end + 1] == '\n' { end + 2 } else { end + 1 }
+}
+
+/// 내용이 한 줄뿐이고 되돌릴 이스케이프가 없는 블록 문자열이면 dedent_into 의 결과가 d 안의 한 구간과
+/// 같습니다. 그 구간을, 아니면 빈 구간을 돌려줍니다. 실제 스키마의 설명은 대부분 이 꼴입니다.
+priv fn single_line(d: [u8]) -> Range {
+    let none = Range { from: 0, to: 0 }
+    let n = d.len()
+    let end = d.find_byte2(0, n, '\n', '\r')
+    let from: u64 = 0
+    if indent_of(d, 0, end) == end {
+        // 첫 줄이 비었으면 둘째 줄이 내용이고, 공통 들여쓰기는 그 줄의 들여쓰기입니다.
+        if end >= n { return none }
+        let at = after_line(d, end)
+        end = d.find_byte2(at, n, '\n', '\r')
+        from = at + indent_of(d, at, end)
+        if from == end { return none }
+    }
+    let rest = end
+    while rest < n {
+        let c = d[rest]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return none }
+        rest += 1
+    }
+    if d.find_byte(from, end, '\\') < end { return none }
+    Range { from, to: end }
 }
 
 /// GraphQL 명세의 BlockStringValue 를 바이트 위에서 바로 합니다.

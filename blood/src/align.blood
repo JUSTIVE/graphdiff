@@ -99,7 +99,7 @@ priv fn take_region<G: Grammar>(x: AlignInput, mut toks: Vec<u64>, mut out: Alig
     let ok = try {
         // Eof 까지 넣어 구간을 서로 떼어 둡니다.
         lex(x.new, rs, q, mut toks)?
-        G.skim(x.new, toks.view_of(), at, mut out.defs)?
+        G.skim(x.new, toks.view_of(), at, true, mut out.defs)?
         true
     } catch {
         SyntaxError { .. } => false
@@ -181,7 +181,7 @@ pub fn align_new<G: Grammar>(old: Source, defs: [DefSpan], new: Source, max_chan
                 if e > o + common || !x.clean_end(e, pn + (e - s)) { break }
                 let d = defs[i]
                 out.defs.push(DefSpan {
-                    key: d.key, from: NO_TOKENS, to: NO_TOKENS, start: pn, end: pn + (d.end - s), kind: d.kind, ext: d.ext,
+                    key: d.key, part: 0, from: NO_TOKENS, to: NO_TOKENS, start: pn, end: pn + (d.end - s), kind: d.kind, ext: d.ext,
                 })
                 out.matched.push(i.to_u32())
                 pn += e - s

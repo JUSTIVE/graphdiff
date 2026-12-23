@@ -54,7 +54,7 @@ priv fn measure<G: graphdiff.Grammar>(old: graphdiff.Source, new: graphdiff.Sour
         it.count()
     }?
     show("parse", t)?
-    t = time(rounds) { graphdiff.diff_strict<G>(old, new)?.changes.len() }?
+    t = time(rounds) { graphdiff.diff_strict<G>(old, new, graphdiff.Tuning {})?.changes.len() }?
     show("full diff", t)?
     t = time(rounds) { graphdiff.diff_incremental<G>(old, new, graphdiff.Tuning {})?.changes.len() }?
     show("incremental diff", t)?

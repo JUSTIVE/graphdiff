@@ -13,17 +13,17 @@ namespace graphdiff
 
 /// 문서 종류마다 다른 부분입니다.
 pub trait Grammar {
-    fn skim(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError }
-    fn parse(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> Self fails { SyntaxError }
+    fn skim(src: Source, toks: [u64], from: u64, deep: bool, mut out: Vec<DefSpan>) fails { SyntaxError }
+    fn parse(mut it: Interner, src: Source, toks: [Vec<u64>], scope: Scope) -> Self fails { SyntaxError }
     fn renumber(mut doc: Self, map: [u32])
     fn compare(old: Self, new: Self, it: Interner) -> Report
 }
 
 impl Grammar for SchemaDoc {
-    fn skim(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
-        skim_schema(src, toks, from, mut out)?
+    fn skim(src: Source, toks: [u64], from: u64, deep: bool, mut out: Vec<DefSpan>) fails { SyntaxError } {
+        skim_schema(src, toks, from, deep, mut out)?
     }
-    fn parse(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> SchemaDoc fails { SyntaxError } {
+    fn parse(mut it: Interner, src: Source, toks: [Vec<u64>], scope: Scope) -> SchemaDoc fails { SyntaxError } {
         parse_schema(mut it, src, toks, scope)?
     }
     fn renumber(mut doc: SchemaDoc, map: [u32]) { doc.remap(map) }
@@ -31,10 +31,10 @@ impl Grammar for SchemaDoc {
 }
 
 impl Grammar for QueryDoc {
-    fn skim(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
-        skim_query(src, toks, from, mut out)?
+    fn skim(src: Source, toks: [u64], from: u64, deep: bool, mut out: Vec<DefSpan>) fails { SyntaxError } {
+        skim_query(src, toks, from, deep, mut out)?
     }
-    fn parse(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> QueryDoc fails { SyntaxError } {
+    fn parse(mut it: Interner, src: Source, toks: [Vec<u64>], scope: Scope) -> QueryDoc fails { SyntaxError } {
         parse_query(mut it, src, toks, scope)?
     }
     fn renumber(mut doc: QueryDoc, map: [u32]) { doc.remap(map) }
@@ -57,7 +57,18 @@ pub struct Tuning {
 }
 
 /// 한 문서의 준비 결과입니다.
-pub struct Side { toks: Vec<u64>, defs: Vec<DefSpan> }
+pub struct Side {
+    /// 토큰 조각들. 조각마다 Eof 로 끝납니다. 문서를 나눠 렉싱한 결과를 이어 붙이지 않고 그대로 둡니다
+    /// (이어 붙이면 토큰이 잠시 두 벌이 되어 최대 메모리가 그만큼 늘어납니다). 비어 있으면 토큰이 없습니다.
+    toks: Vec<Vec<u64>>
+    defs: Vec<DefSpan>
+}
+
+priv fn Side.of_aligned(move toks: Vec<u64>, move defs: Vec<DefSpan>) -> Side {
+    let s = Side { toks: [], defs: move defs }
+    if toks.len() > 0 { s.toks.push(move toks) }
+    s
+}
 
 priv struct Prepared {
     old: Side
@@ -85,64 +96,71 @@ priv fn split_points(src: Source, chunks: u64) -> Vec<Range> {
     out
 }
 
-/// [r.from, r.to) 를 렉싱·훑기합니다. headers 면 본문을 건너뛰고 토큰을 버립니다.
-priv fn scan<G: Grammar>(src: Source, r: Range, headers: bool) -> Side fails { SyntaxError } {
+/// 문서를 얼마나 자세히 준비할지입니다.
+@derive(Copy, Eq)
+priv enum Detail {
+    /// 정의 경계만 찾습니다. 본문은 렉싱하지 않고 토큰도 남기지 않습니다.
+    Headers
+    /// 토큰은 모두 만들되 본문의 문법은 검사하지 않습니다. 알리는 오류는 Headers 와 같습니다.
+    Tokens
+    /// 본문의 문법까지 검사합니다.
+    Full
+}
+
+/// [r.from, r.to) 를 렉싱·훑기합니다.
+priv fn scan<G: Grammar>(src: Source, r: Range, detail: Detail) -> Side fails { SyntaxError } {
+    let headers = detail == .Headers
     let size = r.to - r.from
     let toks: Vec<u64> = Vec.with_capacity(if headers { size / 64 + 64 } else { size / 6 + 64 })
     let defs: Vec<DefSpan> = Vec.with_capacity(size / 512 + 8)
     if headers { lex_headers(src, r.from, r.to, mut toks)? } else { lex(src, r.from, r.to, mut toks)? }
-    G.skim(src, toks.view_of(), 0, mut defs)?
+    G.skim(src, toks.view_of(), 0, detail == .Full, mut defs)?
     if headers {
-        toks = []
         for d in mut defs {
             d.from = NO_TOKENS
             d.to = NO_TOKENS
         }
     }
-    Side { toks: move toks, defs: move defs }
+    let out = Side { toks: [], defs: move defs }
+    if !headers { out.toks.push(move toks) }
+    out
 }
 
-/// 문서를 조각으로 나눠 동시에 렉싱·훑기를 하고 이어 붙입니다.
+/// 문서를 조각으로 나눠 동시에 렉싱·훑기를 하고 정의를 문서 순서로 모읍니다.
 ///
 /// 경계는 추측입니다. 경계가 블록 문자열 안이거나 정의 가운데라면 앞 조각이 반드시
 /// "끝나지 않은 문자열/정의" 오류를 내므로(앞 조각이 오류 없이 끝났다면 그 자리는 문자열 밖, 정의 사이입니다)
 /// 그때는 처음부터 순차로 다시 합니다. 진짜 문법 오류도 순차 경로가 원래 위치로 알려 줍니다.
-priv fn prepare<G: Grammar>(src: Source, headers: bool, max_chunks: u64, t: Tuning) -> Side needs { std.tasks.Tasks } fails { SyntaxError } {
+priv fn prepare<G: Grammar>(src: Source, detail: Detail, max_chunks: u64, t: Tuning) -> Side needs { std.tasks.Tasks } fails { SyntaxError } {
     let whole = Range { from: 0, to: src.len }
     let chunks = std.num.min(max_chunks, src.len / t.chunk)
-    if chunks < 2 { return scan<G>(src, whole, headers)? }
+    if chunks < 2 { return scan<G>(src, whole, detail)? }
     let points = split_points(src, chunks)
     let parts = std.tasks.par_map(points) { r =>
-        let part: Option<Side> = try { .Some(scan<G>(src, r, headers)?) } catch { SyntaxError { .. } => .None }
+        let part: Option<Side> = try { .Some(scan<G>(src, r, detail)?) } catch { SyntaxError { .. } => .None }
         part
     }
-    let tokens: u64 = 1
     let count: u64 = 0
     for p in parts {
         match p {
-            .None => { return scan<G>(src, whole, headers)? }
-            .Some(s) => {
-                tokens += s.toks.len()
-                count += s.defs.len()
-            }
+            .None => { return scan<G>(src, whole, detail)? }
+            .Some(s) => { count += s.defs.len() }
         }
     }
-    let out = Side { toks: Vec.with_capacity(if headers { 0 } else { tokens }), defs: Vec.with_capacity(count) }
-    for p in parts {
-        if p is .Some(s) {
-            if headers {
-                out.defs.append_copy(s.defs)
-                continue
+    let out = Side { toks: Vec.with_capacity(parts.len()), defs: Vec.with_capacity(count) }
+    for p in move parts {
+        match move p {
+            .None => {}
+            .Some(s) => {
+                let Side { toks, defs } = move s
+                let part = out.toks.len().to_u32()
+                for d in defs {
+                    let moved = d
+                    moved.part = part
+                    out.defs.push(moved)
+                }
+                out.toks.append_move(move toks)
             }
-            // 조각마다 끝의 Eof 를 빼고 이어 붙이며 정의의 토큰 위치를 옮깁니다.
-            let _ = out.toks.try_pop()
-            let base = out.toks.len()
-            for d in s.defs {
-                out.defs.push(DefSpan {
-                    key: d.key, from: d.from + base, to: d.to + base, start: d.start, end: d.end, kind: d.kind, ext: d.ext,
-                })
-            }
-            out.toks.append_copy(s.toks)
         }
     }
     move out
@@ -246,10 +264,13 @@ priv fn lex_changed(src: Source, mut s: Side, changed: [bool]) fails { SyntaxErr
     for k in 0..s.defs.len() {
         let d = s.defs[k]
         if !changed[k] || d.from != NO_TOKENS { continue }
-        let at = s.toks.len()
-        lex(src, d.start, d.end, mut s.toks)?
+        if s.toks.len() == 0 { s.toks.push([]) }
+        let part = s.toks.len() - 1
+        let at = s.toks[part].len()
+        lex(src, d.start, d.end, mut s.toks[part])?
+        s.defs[k].part = part.to_u32()
         s.defs[k].from = at
-        s.defs[k].to = s.toks.len() - 1
+        s.defs[k].to = s.toks[part].len() - 1
     }
 }
 
@@ -265,7 +286,7 @@ priv fn attach_tokens<G: Grammar>(src: Source, mut s: Side, changed: [bool], t: 
     }
     if bytes * 4 > src.len && s.toks.len() == 0 {
         let whole: Option<Side> = try {
-            .Some(prepare<G>(src, false, std.tasks.Tasks.width(), t)?)
+            .Some(prepare<G>(src, .Tokens, std.tasks.Tasks.width(), t)?)
         } catch {
             SyntaxError { .. } => .None
         }
@@ -280,7 +301,7 @@ priv fn attach_tokens<G: Grammar>(src: Source, mut s: Side, changed: [bool], t: 
         }
     }
     lex_changed(src, mut s, changed)?
-    if s.toks.len() == 0 { s.toks.push(pack(T_EOF, src.len, 0)) }
+    if s.toks.len() == 0 { s.toks.push([pack(T_EOF, src.len, 0)]) }
 }
 
 priv fn same_places(a: [DefSpan], b: [DefSpan]) -> bool {
@@ -296,16 +317,16 @@ priv fn same_places(a: [DefSpan], b: [DefSpan]) -> bool {
 /// 바뀐 정의만 파싱하도록 범위를 만듭니다. 루트 타입 기본값은 건너뛴 정의까지 포함한 문서 전체 기준이어야
 /// 하므로 키 표에서 봅니다.
 priv fn scope_of(s: Side, m: KeyMap, changed: [bool]) -> Scope {
-    let ranges: Vec<Range> = []
+    let pieces: Vec<Piece> = []
     for k in 0..s.defs.len() {
-        if changed[k] { ranges.push(Range { from: s.defs[k].from, to: s.defs[k].to }) }
+        if changed[k] { pieces.push(Piece { part: s.defs[k].part.to_u64(), from: s.defs[k].from, to: s.defs[k].to }) }
     }
     let roots = [
         m.find(even_key("Query", 0, 5)) != NONE,
         m.find(even_key("Mutation", 0, 8)) != NONE,
         m.find(even_key("Subscription", 0, 12)) != NONE,
     ]
-    .Only { ranges: move ranges, roots }
+    .Only { pieces: move pieces, roots }
 }
 
 /// 두 문서의 준비가 끝난 뒤: 묶음 비교 → 토큰 붙이기 → 바뀐 정의 파싱 → diff.
@@ -349,18 +370,13 @@ priv fn finish<G: Grammar>(old: Source, new: Source, move p: Prepared, t: Tuning
     }
     // 바뀐 부분이 크면 두 쪽을 따로 인터너를 써서 동시에 파싱하고 new 의 id 를 옮깁니다.
     let (a, b) = all { parse_alone<G>(old, os.toks, a_scope), parse_alone<G>(new, ns.toks, b_scope) }
-    // 전체 diff 와 같은 순서(old 먼저)로 오류를 냅니다.
-    let left = a?
-    let right = b?
-    let map = left.it.import(right.it)
-    G.renumber(mut right.doc, map)
-    G.compare(left.doc, right.doc, left.it)
+    compare_alone<G>(move a, move b)?
 }
 
 priv struct Alone<G> { doc: G, it: Interner }
 
 /// 오류를 값으로 돌려줘, 둘 다 실패했을 때 어느 쪽을 알릴지 부른 쪽이 고르게 합니다.
-priv fn parse_alone<G: Grammar>(src: Source, toks: [u64], scope: Scope) -> Result<Alone<G>, SyntaxError> {
+priv fn parse_alone<G: Grammar>(src: Source, toks: [Vec<u64>], scope: Scope) -> Result<Alone<G>, SyntaxError> {
     let it = Interner.new()
     try {
         let doc = G.parse(mut it, src, toks, scope)?
@@ -370,19 +386,28 @@ priv fn parse_alone<G: Grammar>(src: Source, toks: [u64], scope: Scope) -> Resul
     }
 }
 
-priv fn prepare_result<G: Grammar>(src: Source, headers: bool, chunks: u64, t: Tuning) -> Result<Side, SyntaxError> needs { std.tasks.Tasks } {
-    try { .Ok(prepare<G>(src, headers, chunks, t)?) } catch { SyntaxError { message } => .Err(SyntaxError { message }) }
+/// 따로 파싱한 두 문서를 비교합니다. 순서대로 파싱했을 때처럼 old 의 오류를 먼저 냅니다.
+priv fn compare_alone<G: Grammar>(move a: Result<Alone<G>, SyntaxError>, move b: Result<Alone<G>, SyntaxError>) -> Report fails { SyntaxError } {
+    let left = a?
+    let right = b?
+    let map = left.it.import(right.it)
+    G.renumber(mut right.doc, map)
+    G.compare(left.doc, right.doc, left.it)
+}
+
+priv fn prepare_result<G: Grammar>(src: Source, detail: Detail, chunks: u64, t: Tuning) -> Result<Side, SyntaxError> needs { std.tasks.Tasks } {
+    try { .Ok(prepare<G>(src, detail, chunks, t)?) } catch { SyntaxError { message } => .Err(SyntaxError { message }) }
 }
 
 /// 두 문서를 맞추지 않고 준비합니다. 크면 코어를 반씩 나눠 동시에 합니다.
-priv fn prepare_both<G: Grammar>(old: Source, new: Source, headers: bool, t: Tuning) -> Prepared needs { std.tasks.Tasks } fails { SyntaxError } {
+priv fn prepare_both<G: Grammar>(old: Source, new: Source, detail: Detail, t: Tuning) -> Prepared needs { std.tasks.Tasks } fails { SyntaxError } {
     if old.len + new.len < t.parallel_bytes {
-        let a = prepare<G>(old, headers, 1, t)?
-        let b = prepare<G>(new, headers, 1, t)?
+        let a = prepare<G>(old, detail, 1, t)?
+        let b = prepare<G>(new, detail, 1, t)?
         return Prepared { old: move a, new: move b, matched: [] }
     }
     let half = std.num.max(std.tasks.Tasks.width() / 2, 1)
-    let (a, b) = all { prepare_result<G>(old, headers, half, t), prepare_result<G>(new, headers, half, t) }
+    let (a, b) = all { prepare_result<G>(old, detail, half, t), prepare_result<G>(new, detail, half, t) }
     let left = a?
     let right = b?
     Prepared { old: move left, new: move right, matched: [] }
@@ -391,14 +416,14 @@ priv fn prepare_both<G: Grammar>(old: Source, new: Source, headers: bool, t: Tun
 /// 원래 렉서로 old 를 통째로 준비하고 new 를 맞춥니다. 맞추기를 포기하면 new 도 통째로 준비합니다.
 priv fn prepare_full_aligned<G: Grammar>(old: Source, new: Source, t: Tuning) -> Prepared needs { std.tasks.Tasks } fails { SyntaxError } {
     let width = std.tasks.Tasks.width()
-    let a = prepare<G>(old, false, width, t)?
+    let a = prepare<G>(old, .Full, width, t)?
     match align_new<G>(old, a.defs, new, t.max_changed) {
         .Some(x) => {
             let Aligned { toks, defs, matched, .. } = move x
-            Prepared { old: move a, new: Side { toks: move toks, defs: move defs }, matched: move matched }
+            Prepared { old: move a, new: Side.of_aligned(move toks, move defs), matched: move matched }
         }
         .None => {
-            let b = prepare<G>(new, false, width, t)?
+            let b = prepare<G>(new, .Full, width, t)?
             Prepared { old: move a, new: move b, matched: [] }
         }
     }
@@ -410,24 +435,24 @@ priv enum Fast { Ready(Prepared), GaveUp, Failed }
 /// old 는 머리 모드로 정의 경계·키만 얻고, new 는 그 경계에 맞춰 바뀐 구간만 렉싱합니다.
 priv fn prepare_fast<G: Grammar>(old: Source, new: Source, t: Tuning) -> Fast needs { std.tasks.Tasks } {
     if t.max_changed == 0 {
-        return try { .Ready(prepare_both<G>(old, new, true, t)?) } catch { SyntaxError { .. } => .Failed }
+        return try { .Ready(prepare_both<G>(old, new, .Headers, t)?) } catch { SyntaxError { .. } => .Failed }
     }
     let chunks = if old.len + new.len >= t.parallel_bytes { std.tasks.Tasks.width() } else { 1 }
-    let side: Option<Side> = try { .Some(prepare<G>(old, true, chunks, t)?) } catch { SyntaxError { .. } => .None }
+    let side: Option<Side> = try { .Some(prepare<G>(old, .Headers, chunks, t)?) } catch { SyntaxError { .. } => .None }
     match move side {
         .None => .Failed,
         .Some(a) => match align_new<G>(old, a.defs, new, t.max_changed) {
             .Some(x) => {
                 let Aligned { toks, defs, matched, .. } = move x
-                .Ready(Prepared { old: move a, new: Side { toks: move toks, defs: move defs }, matched: move matched })
+                .Ready(Prepared { old: move a, new: Side.of_aligned(move toks, move defs), matched: move matched })
             }
             .None => .GaveUp,
         },
     }
 }
 
-priv fn full_diff<G: Grammar>(old: Source, new: Source, t: Tuning) -> Report needs { std.tasks.Tasks } fails { SyntaxError } {
-    let p = prepare_both<G>(old, new, false, t)?
+priv fn full_diff<G: Grammar>(old: Source, new: Source, detail: Detail, t: Tuning) -> Report needs { std.tasks.Tasks } fails { SyntaxError } {
+    let p = prepare_both<G>(old, new, detail, t)?
     finish<G>(old, new, move p, t)?
 }
 
@@ -438,18 +463,18 @@ pub fn diff_incremental<G: Grammar>(old: Source, new: Source, t: Tuning) -> Repo
             .Ready(p) => { return finish<G>(old, new, move p, t)? }
             .GaveUp => {
                 // 촘촘한 변경: 어차피 거의 다 렉싱해야 하므로 두 문서를 통째로 동시에 렉싱하는 쪽이 빠릅니다.
-                // 실패하면(바뀌지 않은 정의 본문의 오류 등) 머리 모드로 다시 해서 기본 모드의 동작을 지키고,
-                // 머리 모드 준비마저 실패하면 원래 오류를 냅니다.
-                return try { full_diff<G>(old, new, t)? } catch {
-                    SyntaxError { message } => {
+                // 실패하면(바뀌지 않은 정의 본문의 끝나지 않은 문자열 등) 머리 모드로 다시 해서 기본 모드의
+                // 동작을 지키고, 머리 모드 준비마저 실패하면 본문까지 훑어 문서에서 맨 앞에 있는 오류를 냅니다.
+                return try { full_diff<G>(old, new, .Tokens, t)? } catch {
+                    SyntaxError { .. } => {
                         let retry: Option<Prepared> = try {
-                            .Some(prepare_both<G>(old, new, true, t)?)
+                            .Some(prepare_both<G>(old, new, .Headers, t)?)
                         } catch {
                             SyntaxError { .. } => .None
                         }
                         match move retry {
                             .Some(p) => finish<G>(old, new, move p, t)?,
-                            .None => fail SyntaxError { message },
+                            .None => full_diff<G>(old, new, .Full, t)?,
                         }
                     }
                 }
@@ -458,21 +483,35 @@ pub fn diff_incremental<G: Grammar>(old: Source, new: Source, t: Tuning) -> Repo
             .Failed => {}
         }
     }
-    if t.max_changed == 0 { return full_diff<G>(old, new, t)? }
+    if t.max_changed == 0 { return full_diff<G>(old, new, .Full, t)? }
     let p = prepare_full_aligned<G>(old, new, t)?
     finish<G>(old, new, move p, t)?
 }
 
 /// 두 문서를 통째로 파싱해 비교합니다. 증분 diff 가 건너뛰는, 두 문서에서 같은 정의 본문 안의 오류까지 알립니다.
-pub fn diff_strict<G: Grammar>(old: Source, new: Source) -> Report fails { SyntaxError } {
+pub fn diff_strict<G: Grammar>(old: Source, new: Source, t: Tuning) -> Report needs { std.tasks.Tasks } fails { SyntaxError } {
+    if old.len + new.len >= t.parallel_bytes {
+        let (a, b) = all { parse_whole_alone<G>(old), parse_whole_alone<G>(new) }
+        return compare_alone<G>(move a, move b)?
+    }
     let it = Interner.new()
     let a = parse_whole<G>(mut it, old)?
     let b = parse_whole<G>(mut it, new)?
     G.compare(a, b, it)
 }
 
+priv fn parse_whole_alone<G: Grammar>(src: Source) -> Result<Alone<G>, SyntaxError> {
+    let it = Interner.new()
+    try {
+        let doc = parse_whole<G>(mut it, src)?
+        .Ok(Alone { doc: move doc, it: move it })
+    } catch {
+        SyntaxError { message } => .Err(SyntaxError { message })
+    }
+}
+
 pub fn parse_whole<G: Grammar>(mut it: Interner, src: Source) -> G fails { SyntaxError } {
     let toks: Vec<u64> = Vec.with_capacity(src.len / 6 + 64)
     lex(src, 0, src.len, mut toks)?
-    G.parse(mut it, src, toks, .Whole)?
+    G.parse(mut it, src, [move toks], .Whole)?
 }

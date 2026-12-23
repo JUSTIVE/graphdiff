@@ -5,7 +5,8 @@ namespace graphdiff
 // SIMD 경로는 simdjson 의 1단계처럼 64바이트 블록마다 두 비트마스크를 만듭니다.
 //   - ws:   공백 문자(' ', '\t', '\n', '\r', ',')
 //   - name: 이름 문자([A-Za-z0-9_])
-// 다음 토큰 시작은 `ctz(~ws >> off)`, 이름 끝은 `ctz(~name >> off)` 한 번으로 찾습니다.
+// 공백이 아니고 이름의 가운데도 아닌 비트가 토큰의 시작입니다. 이름과 한 글자 구두점은 시작 바이트로 표를
+// 한 번 읽고 이름 길이를 더해 분기 없이 만듭니다(둘이 불규칙하게 섞여 있어 분기 예측이 자주 빗나갑니다).
 // 문자열·주석은 상태가 있어 마스크 대신 64바이트씩 다음 특수 문자까지 건너뜁니다.
 //
 // lex_scalar 는 같은 결과를 내는 바이트 단위 레퍼런스입니다. 테스트에서 SIMD 경로와 비교합니다.
@@ -46,6 +47,19 @@ pub fn is_digit(c: u8) -> bool { (c - 48) < 10 }
 
 @inline(always)
 pub fn is_name_char(c: u8) -> bool { is_name_start(c) || is_digit(c) }
+
+priv fn start_table() -> [u64; 256] {
+    let t: [u64; 256] = [0; 256]
+    for c in 0u64..256 {
+        let k = PUNCT[c].to_u64()
+        if k != 0 { t[c] = pack(k, 0, 1) }
+        if is_name_start(c.to_u8()) { t[c] = pack(T_NAME, 0, 0) }
+    }
+    t
+}
+
+/// 토큰의 첫 바이트 → 시작 위치와 이름 길이만 더하면 되는 토큰. 이름·한 글자 구두점이 아니면 0 입니다.
+const START: [u64; 256] = start_table()
 
 /// b[at..at+64) 의 공백 마스크. 비트 i 가 바이트 at+i 입니다.
 @inline(always)
@@ -260,7 +274,7 @@ pub fn lex_scalar(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails {
     out.push(pack(T_EOF, stop, 0))
 }
 
-/// 64바이트 블록 비트마스크로 공백과 이름을 건너뛰는 SIMD 렉서입니다.
+/// 64바이트 블록 비트마스크로 토큰 시작을 찾는 SIMD 렉서입니다.
 @overflow(wrap)
 pub fn lex(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { SyntaxError } {
     let b = src.bytes.view_of()
@@ -268,6 +282,7 @@ pub fn lex(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { Syntax
     let block = FULL
     let ws: u64 = 0
     let nm: u64 = 0
+    // pos 는 늘 토큰 사이입니다. 그래서 pos 의 바이트는 앞 바이트와 상관없이 새 토큰의 시작입니다.
     while pos < stop {
         let at = pos & ~63
         if at != block {
@@ -276,21 +291,22 @@ pub fn lex(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { Syntax
             nm = name_mask(v)
             block = at
         }
-        let solid = ~ws >> (pos - at)
-        if solid == 0 {
-            pos = at + 64
-            continue
-        }
-        pos += solid.trailing_zeros()
-        if pos >= stop { break }
-        let off = pos - at
-        let c = b[pos]
-        if ((nm >> off) & 1) != 0 && !is_digit(c) {
-            let s = pos
+        let here: u64 = 1 << (pos - at)
+        let starts = ~ws & (~(nm & (nm << 1)) | here) & ~(here - 1)
+        if stop - at < 64 { starts &= (1 << (stop - at)) - 1 }
+        pos = at + 64
+        while starts != 0 {
+            let off = starts.trailing_zeros()
+            let s = at + off
+            let t = START[b[s].to_u64()]
+            // 구두점이면 0, 이름이면 길이입니다. 이름이 블록 끝에 닿으면 rest 가 0 입니다.
             let rest = ~nm >> off
-            if rest != 0 {
-                pos += rest.trailing_zeros()
-            } else {
+            if t != 0 && rest != 0 {
+                out.push(t + s + (rest.trailing_zeros() << 32))
+                starts &= starts - 1
+                continue
+            }
+            if t != 0 {
                 // 이름이 다음 블록으로 넘어갑니다. 패딩은 공백이라 len 안에서 반드시 끝납니다.
                 loop {
                     block += 64
@@ -301,17 +317,14 @@ pub fn lex(src: Source, start: u64, stop: u64, mut out: Vec<u64>) fails { Syntax
                 }
                 pos = block + (~nm).trailing_zeros()
                 check_len(src, s, pos)?
+                out.push(pack(T_NAME, s, pos - s))
+                break
             }
-            out.push(pack(T_NAME, s, pos - s))
-        } else {
-            // 한 글자 구두점은 함수 호출 없이 표 조회로 바로 처리합니다(가장 흔한 경우).
-            let k = PUNCT[c.to_u64()].to_u64()
-            if k != T_EOF {
-                out.push(pack(k, pos, 1))
-                pos += 1
-            } else {
-                pos = lex_other(src, b, stop, pos, mut out)?
-            }
+            pos = lex_other(src, b, stop, s, mut out)?
+            // 이 블록 안에서 끝났으면 읽어 둔 마스크로 이어 갑니다.
+            if pos >= at + 64 { break }
+            starts &= ~((1 << (pos - at)) - 1)
+            pos = at + 64
         }
     }
     out.push(pack(T_EOF, stop, 0))

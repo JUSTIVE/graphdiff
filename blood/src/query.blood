@@ -153,10 +153,10 @@ priv fn QueryParser.definition(mut p: QueryParser, mut it: Interner) fails { Syn
     }
 }
 
-pub fn parse_query(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> QueryDoc fails { SyntaxError } {
-    let work = scope.tokens(toks.len())
+pub fn parse_query(mut it: Interner, src: Source, toks: [Vec<u64>], scope: Scope) -> QueryDoc fails { SyntaxError } {
+    let work = scope.tokens(toks[0].len())
     let p = QueryParser {
-        c: Cursor.new(src, toks),
+        c: Cursor.new(src, toks[0]),
         w: Canon.new(),
         doc: QueryDoc { ops: [], frags: [], vars: [], sels: Vec.with_capacity(work / 3 + 4) },
     }
@@ -164,8 +164,9 @@ pub fn parse_query(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> 
         .Whole => {
             while p.c.kind() != T_EOF { p.definition(mut it)? }
         }
-        .Only { ranges, .. } => {
-            for r in ranges {
+        .Only { pieces, .. } => {
+            for r in pieces {
+                p.c.toks = toks[r.part].view_of()
                 p.c.i = r.from
                 p.definition(mut it)?
                 if p.c.i != r.to { fail p.c.error("Definition boundary mismatch between skim and parse") }

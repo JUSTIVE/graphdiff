@@ -16,7 +16,20 @@ priv fn render(r: Report) -> str {
 }
 
 priv fn strict<G: Grammar>(a: str, b: str) -> str {
-    try { render(diff_strict<G>(bytes_source(a, "old"), bytes_source(b, "new"))?) } catch {
+    try {
+        let old = bytes_source(a, "old")
+        let new = bytes_source(b, "new")
+        let it = Interner.new()
+        let x = parse_whole<G>(mut it, old)?
+        let y = parse_whole<G>(mut it, new)?
+        render(G.compare(x, y, it))
+    } catch {
+        SyntaxError { message } => "error $message"
+    }
+}
+
+priv fn strict_tuned<G: Grammar>(a: str, b: str, t: Tuning) -> str needs { std.tasks.Tasks } {
+    try { render(diff_strict<G>(bytes_source(a, "old"), bytes_source(b, "new"), t)?) } catch {
         SyntaxError { message } => "error $message"
     }
 }
@@ -54,6 +67,9 @@ priv fn variants() -> Vec<Tuning> {
 priv fn agree<G: Grammar>(a: str, b: str) -> str needs { std.tasks.Tasks } {
     let full = strict<G>(a, b)
     let relaxed = strict<G>(a, a).starts_with("error") && strict<G>(b, b).starts_with("error")
+    for bytes in [0u64, NEVER_PARALLEL] {
+        if strict_tuned<G>(a, b, Tuning { parallel_bytes: bytes }) != full { flunk("strict parallel_bytes=$bytes\n--- old\n$a\n--- new\n$b") }
+    }
     for t in variants() {
         let got = incremental<G>(a, b, t)
         if !(got == full || (t.headers && relaxed)) { flunk("variant headers=${t.headers} chunk=${t.chunk} max=${t.max_changed}\n--- old\n$a\n--- new\n$b\n--- full\n$full--- incremental\n$got") }
@@ -249,5 +265,71 @@ test "padded interning agrees with plain interning" {
             assert id == it.intern_padded(padded, 0, src.len) && id == it.intern(b, 0, b.len())
             assert std.bytes.eq(it.text(id), b)
         }
+    }
+}
+
+test "identical argument text is reused only when it is identical" {
+    provide { std.tasks.PoolTasks } {
+        let a = "{ a(x: 1, y: $$v) b(x: 1, y: $$v) c(x: 1 y: $$v) d(x: \")\") e(x: \")\") f(x: 2, y: $$v) }"
+        expect<QueryDoc>(a, a, [])
+        expect<QueryDoc>("{ a(x: 1, y: 2) b(x: 1, y: 2) }", "{ a(x: 1 y: 2) b(x:1,y:2) }", [])
+        expect<QueryDoc>("{ a(x: 1) b(x: 1) c(x: 1) }", "{ a(x: 1) b(x: 2) c(x: 1) }", ["SelectionArgumentsChanged dangerous (anonymous query).b"])
+        assert strict<QueryDoc>("{ a(x: 1) b(x: 1 }", "").contains("error")
+        assert strict<QueryDoc>("{ a(x 1) a(x 1) }", "").contains("Expected ':'")
+    }
+}
+
+test "the first error in the document wins when a later header is broken too" {
+    provide { std.tasks.PoolTasks } {
+        let bad = "type A { a Int }\ntype B { b: Int }\n)"
+        assert agree<SchemaDoc>("type A { a: Int }", bad).contains("Expected ':'")
+        let _ = agree<QueryDoc>("{ a }", "query Q { }\nquery R { a }\nfoo")
+    }
+}
+
+test "one line descriptions hash the same bytes dedent writes" {
+    let letters: [u8] = " \t\n\r\\\"a"
+    let hits: u64 = 0
+    // 일곱 글자로 만든 길이 0..5 의 모든 문자열입니다.
+    for len in 0u64..6 {
+        let total: u64 = 1
+        for _i in 0..len { total *= 7 }
+        for code in 0..total {
+            let d = std.bytes.Bytes.new()
+            let x = code
+            for _i in 0..len {
+                d.push_byte(letters[x % 7])
+                x /= 7
+            }
+            let line = single_line(d.view_of())
+            if line.to > line.from {
+                hits += 1
+                let out = std.bytes.Bytes.new()
+                dedent_into(mut out, d.view_of())
+                assert std.bytes.eq(out.view_of(), d.view_range(line.from, line.to))
+            }
+        }
+    }
+    assert hits > 500
+}
+
+test "both intern paths give the same ids" {
+    let it = Interner.new()
+    let text = "abcdefghijklmnopqrstuvwxyz                                "
+    let src = bytes_source(text, "t")
+    for start in 0u64..5 {
+        for len in 1u64..21 {
+            let a = it.intern(text, start, len)
+            assert it.intern_padded(src.bytes.view_of(), start, len) == a
+            assert std.bytes.eq(it.text(a), text[start..start + len])
+        }
+    }
+}
+
+test "a missing variable name is worded by the pass that finds it" {
+    provide { std.tasks.PoolTasks } {
+        let bad = "query Q @a(x: $$1) { a }"
+        assert strict<QueryDoc>(bad, "").contains("Expected variable name")
+        assert incremental<QueryDoc>(bad, "{ a }", Tuning {}).contains("Expected name, found '1'")
     }
 }

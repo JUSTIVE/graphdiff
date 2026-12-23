@@ -17,7 +17,8 @@ pub struct DefSpan {
     /// 같은 대상을 가리키는 정의끼리 같은 값입니다. 타입(과 그 extend)·연산은 이름 해시의 짝수,
     /// 디렉티브·프래그먼트는 홀수입니다.
     key: u64
-    /// 토큰 배열 안의 범위입니다.
+    /// 토큰 조각 번호와 그 안의 범위입니다. 훑기는 0 으로 두고, 조각을 모으는 쪽이 채웁니다.
+    part: u32
     from: u64
     to: u64
     /// 원본 바이트 범위입니다.
@@ -41,7 +42,7 @@ priv fn name_key(mut c: Cursor, odd: bool) -> u64 fails { SyntaxError } {
 }
 
 priv fn finish_span(c: Cursor, first: u64, key: u64, kind: u8, ext: bool) -> DefSpan {
-    DefSpan { key, from: first, to: c.i, start: tok_start(c.toks[first]), end: tok_end(c.toks[c.i - 1]), kind, ext }
+    DefSpan { key, part: 0, from: first, to: c.i, start: tok_start(c.toks[first]), end: tok_end(c.toks[c.i - 1]), kind, ext }
 }
 
 // ---- 스키마 -----------------------------------------------------------------
@@ -64,9 +65,34 @@ priv fn skim_arguments_def(mut c: Cursor, mut w: Canon) fails { SyntaxError } {
     c.advance()
 }
 
-priv fn skim_block(mut c: Cursor, mut w: Canon, kind: u8) fails { SyntaxError } {
+/// 본문을 문법 검사 없이 짝 맞는 `}` 까지 건너뜁니다. 머리 모드가 원본에서 하는 일을 토큰 위에서 합니다.
+/// 파서도 중괄호를 늘 짝지어 읽으므로, 문법이 맞는 본문이면 파서와 같은 자리에서 끝납니다.
+priv fn Cursor.skip_body(mut c: Cursor) fails { SyntaxError } {
+    let toks = c.toks
+    let depth: u64 = 0
+    for i in c.i..toks.len() {
+        let k = tok_kind(toks[i])
+        if k == T_BRACE_L {
+            depth += 1
+        } else if k == T_BRACE_R {
+            depth -= 1
+            if depth == 0 {
+                c.i = i + 1
+                return
+            }
+        }
+    }
+    fail c.error("Unterminated definition body")
+}
+
+priv fn skim_block(mut c: Cursor, mut w: Canon, kind: u8, deep: bool) fails { SyntaxError } {
     // 머리 모드: 본문은 건너뛴 상태입니다.
-    if c.skip(T_BODY) || !c.skip(T_BRACE_L) { return }
+    if c.skip(T_BODY) || c.kind() != T_BRACE_L { return }
+    if !deep {
+        c.skip_body()?
+        return
+    }
+    c.advance()
     while c.kind() != T_BRACE_R {
         if c.kind() == T_EOF { fail c.error("Unterminated definition body") }
         if kind == K_INPUT {
@@ -105,8 +131,9 @@ priv fn skim_schema_def(mut c: Cursor, mut w: Canon, ext: bool) fails { SyntaxEr
     c.advance()
 }
 
-/// toks 의 from 번째부터 Eof 까지를 훑어 정의마다 out 에 하나씩 붙입니다.
-pub fn skim_schema(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
+/// toks 의 from 번째부터 Eof 까지를 훑어 정의마다 out 에 하나씩 붙입니다. deep 이 아니면 본문의 문법은
+/// 검사하지 않습니다.
+pub fn skim_schema(src: Source, toks: [u64], from: u64, deep: bool, mut out: Vec<DefSpan>) fails { SyntaxError } {
     let c = Cursor.new(src, toks)
     let w = Canon.new()
     c.i = from
@@ -135,7 +162,7 @@ pub fn skim_schema(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) f
             if kind == K_UNION {
                 if c.skip(T_EQUALS) { skim_names(mut c, T_PIPE)? }
             } else if kind != K_SCALAR {
-                skim_block(mut c, mut w, kind)?
+                skim_block(mut c, mut w, kind, deep)?
             }
         } else if kw == KW_SCHEMA {
             c.advance()
@@ -207,7 +234,7 @@ priv fn skim_variables(mut c: Cursor, mut w: Canon) fails { SyntaxError } {
 }
 
 /// 익명 연산은 문서 안 순서로 짝지으므로 건너뛰면 순번이 어긋납니다. 그래서 키를 0 으로 둡니다.
-pub fn skim_query(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fails { SyntaxError } {
+pub fn skim_query(src: Source, toks: [u64], from: u64, deep: bool, mut out: Vec<DefSpan>) fails { SyntaxError } {
     let c = Cursor.new(src, toks)
     let w = Canon.new()
     c.i = from
@@ -230,7 +257,7 @@ pub fn skim_query(src: Source, toks: [u64], from: u64, mut out: Vec<DefSpan>) fa
             }
             c.skip_directives(mut w)?
         }
-        skim_selection_set(mut c, mut w, 0)?
+        if !deep && c.kind() == T_BRACE_L { c.skip_body()? } else { skim_selection_set(mut c, mut w, 0)? }
         out.push(finish_span(c, first, key, 255, false))
     }
 }

@@ -83,19 +83,23 @@ priv struct Extra { ty: u32, span: Span32 }
 @derive(Copy)
 pub struct Range { from: u64, to: u64 }
 
+/// 정의 하나의 토큰입니다. 토큰 조각들 중 part 번째의 [from, to) 입니다.
+@derive(Copy)
+pub struct Piece { part: u64, from: u64, to: u64 }
+
 /// 토큰 중 어디를 파싱할지입니다.
 pub enum Scope {
     Whole
     /// 이 범위의 정의만 파싱합니다. roots 는 건너뛴 정의까지 포함해 Query·Mutation·Subscription 타입이 있는지입니다.
-    Only { ranges: Vec<Range>, roots: [bool; 3] }
+    Only { pieces: Vec<Piece>, roots: [bool; 3] }
 }
 
 pub fn Scope.tokens(s: Scope, all: u64) -> u64 {
     match s {
         .Whole => all,
-        .Only { ranges, .. } => {
+        .Only { pieces, .. } => {
             let n: u64 = 0
-            for r in ranges { n += r.to - r.from }
+            for r in pieces { n += r.to - r.from }
             n
         }
     }
@@ -433,11 +437,12 @@ priv fn SchemaParser.gather(mut p: SchemaParser) {
 }
 
 /// 토큰을 문서로 파싱합니다. it 은 diff 할 두 문서가 함께 씁니다.
-pub fn parse_schema(mut it: Interner, src: Source, toks: [u64], scope: Scope) -> SchemaDoc fails { SyntaxError } {
-    let work = scope.tokens(toks.len())
+/// toks 는 문서 순서대로 나눈 토큰 조각들입니다. 정의 하나는 한 조각 안에 있고 조각마다 Eof 로 끝납니다.
+pub fn parse_schema(mut it: Interner, src: Source, toks: [Vec<u64>], scope: Scope) -> SchemaDoc fails { SyntaxError } {
+    let work = scope.tokens(toks[0].len())
     // 멤버·인자는 전역 배열 하나에 이어 붙입니다. 토큰 수로 크기를 어림해 키우며 복사하는 일을 줄입니다.
     let p = SchemaParser {
-        c: Cursor.new(src, toks),
+        c: Cursor.new(src, toks[0]),
         w: Canon.new(),
         doc: SchemaDoc {
             types: [],
@@ -457,8 +462,9 @@ pub fn parse_schema(mut it: Interner, src: Source, toks: [u64], scope: Scope) ->
         .Whole => {
             while p.c.kind() != T_EOF { p.definition(mut it)? }
         }
-        .Only { ranges, .. } => {
-            for r in ranges {
+        .Only { pieces, .. } => {
+            for r in pieces {
+                p.c.toks = toks[r.part].view_of()
                 p.c.i = r.from
                 p.definition(mut it)?
                 if p.c.i != r.to { fail p.c.error("Definition boundary mismatch between skim and parse") }
